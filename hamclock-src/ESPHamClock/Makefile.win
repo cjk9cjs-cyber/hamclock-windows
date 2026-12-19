@@ -41,19 +41,19 @@ APP_OBJS = \
 	antenna_lookup.o antennas.o antennas-html.o adif-html.o askmodal.o asknewpos.o \
 	astro.o bandactivity.o nextup.o refsworked.o huntedparks.o parks-html.o bands.o \
 	blinker.o bmp.o borders.o brightness.o cachefile.o callsign.o clocks.o cities.o \
-	color.o configs.o cfg_info.o contests.o cputemp.o dashboard-html.o debug.o \
+	color.o configs.o cfg_info.o contests.o continent.o cputemp.o debug.o \
 	drawextra.o dxcluster.o aprscluster.o dxpeds.o dxpeds_hide.o hamalert.o hamqsl.o \
 	hamsat.o hurricane.o marinewarnings.o firewx.o fires.o quakes.o earthmap.o \
 	earthsat.o eclipsepane.o emetool.o favicon.o fsfree.o gimbal.o gpsd.o grayline.o \
 	kd3tree.o launches.o lightning.o infobox.o iota.o liveweb.o liveweb-html.o \
 	magdecl.o maidenhead.o mapmanage.o menu.o meshtastic.o moon_imgs.o moonpane.o \
-	motd.o ncdxf.o nmea.o nvram.o ontheair.o parsespot.o passwd.o planets.o plot.o \
+	motd.o natzones.o natzones_data.o ncdxf.o nmea.o nvram.o ontheair.o parsespot.o passwd.o planets.o plot.o \
 	plotmap.o plotmgmnt.o potasched.o prefixes.o pskreporter.o qrcodegen.o qrmodal.o \
 	qrz.o radio.o robinson.o rss.o runner.o santa.o sattool.o satsked.o scrollbar.o \
 	scrollstate.o sdo.o selectFont.o setup.o sevenseg.o spacewx.o sphere.o spots.o \
 	stopwatch.o string.o tooltip.o touch.o tz.o userguide.o version.o webserver.o \
 	wefax.o watchlist.o wifi.o wifimeter.o windbadge.o wx.o xota.o zones.o \
-	win32/win32_fb.o win32/hc_posix.o win32/hc_wrap.o
+	win32/win32_fb.o win32/hc_posix.o win32/hc_wrap.o win32/hamclock.o
 
 .PHONY: all clean libs
 
@@ -63,6 +63,9 @@ libs:
 	$(MAKE) -C ArduinoLib libarduino.a
 	$(MAKE) -C wsServer libws.a
 	$(MAKE) -C zlib-hc libzlib-hc.a
+
+win32/hamclock.o: win32/hamclock.rc win32/hamclock.ico
+	windres -O coff -i $< -o $@
 
 hamclock.exe: $(APP_OBJS) libs
 	$(CXX) -o $@ $(APP_OBJS) -LArduinoLib -LwsServer -Lzlib-hc -larduino -lws -lzlib-hc $(LDFLAGS) $(LIBS)

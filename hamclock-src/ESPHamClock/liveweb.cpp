@@ -223,7 +223,7 @@ static void updateExistingClient (ws_cli_conn_t *client)
         struct timeval tv1;
         gettimeofday (&tv1, NULL);
         Serial.printf ("LIVE: client %s: copying img and reading new pixels took %ld usec\n",
-                                ws_getaddress(client), TVDELUS (tv0,tv1));
+                                ws_getaddress(client), (long)TVDELUS (tv0,tv1));
     }
 
     // draw connection counter on main page if not covered by an active menu
@@ -342,6 +342,20 @@ static void updateExistingClient (ws_cli_conn_t *client)
         }
     }
 
+    // browsers fail to decode a sprite image this wide, eg one 128000 pixels wide for a Big dialog,
+    // and then ask for the whole screen anyway. so send that now instead: a png alone is a full image.
+    #define MAX_SPRITE_W 16384                          // pixels
+    if (n_bloks*BLOK_W > MAX_SPRITE_W) {
+        stbi_write_png_compression_level = 2;
+        stbi_write_png_to_func (wifiSTBWrite_helper, client, BUILD_W, BUILD_H, COMP_RGB, img_now, LIVE_RBYTES);
+        if (debugLevel (DEBUG_WEB, 1))
+            Serial.printf ("LIVE: client %s: %d changed blocks, sent full PNG\n", ws_getaddress(client), n_bloks);
+        free (locs);
+        free (img_client);
+        return_session_pixels (pixels);
+        return;
+    }
+
     // now create one wide image containing each region as a separate sprite.
     // remember each region must work as a separate image of size lx1 blocks.
     uint8_t *chg_regns = (uint8_t*) malloc (n_bloks * BLOK_NBYTES);
@@ -363,7 +377,7 @@ static void updateExistingClient (ws_cli_conn_t *client)
         struct timeval tv1;
         gettimeofday (&tv1, NULL);
         Serial.printf ("LIVE: client %s: built %d regions from %d blocks in %ld usec\n",
-                        ws_getaddress(client), n_regns, n_bloks, TVDELUS (tv0, tv1));
+                        ws_getaddress(client), n_regns, n_bloks, (long)TVDELUS (tv0, tv1));
     }
 
     // time header creation and png write
@@ -398,7 +412,7 @@ static void updateExistingClient (ws_cli_conn_t *client)
         struct timeval tv1;
         gettimeofday (&tv1, NULL);
         Serial.printf ("LIVE: client %s: write hdr %d bytes and update took %ld usec\n",
-                        ws_getaddress(client), hdr_l, TVDELUS (tv0,tv1));
+                        ws_getaddress(client), hdr_l, (long)TVDELUS (tv0,tv1));
     }
 
     if (debugLevel (DEBUG_WEB, 2))
@@ -1110,6 +1124,25 @@ void setLiveWebKbNav (bool on)
         liveweb_kbnav_gen++;
     }
     pthread_mutex_unlock (&lw_url_lock);
+}
+
+/* If a staged url is waiting for a host without a Live Web client (e.g. browser/wasm),
+ * copy it into buf as "open URL" or "embed URL", the same verbs sendURL() sends, clear it
+ * and return true; else return false.
+ */
+bool takeLiveWebURL (char *buf, size_t buf_len)
+{
+    bool got = false;
+    pthread_mutex_lock (&lw_url_lock);
+    if (liveweb_openurl) {
+        snprintf (buf, buf_len, "%s%s", liveweb_openurl_embed ? "embed " : "open ", liveweb_openurl);
+        free (liveweb_openurl);
+        liveweb_openurl = NULL;
+        liveweb_openurl_embed = false;
+        got = true;
+    }
+    pthread_mutex_unlock (&lw_url_lock);
+    return (got);
 }
 
 /* record desire for most recent touch client to paste from clipboard.

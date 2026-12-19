@@ -179,6 +179,8 @@ bool askModalText (const char *title, const char *prompt, char text[], size_t ma
         Serial.printf ("askModalText: failed to get backing store\n");
         return false;
     }
+    const SBox full_b = {0, 0, (uint16_t)tft.width(), (uint16_t)tft.height()};
+    const SBox *prev_cover = menuCoverBox (&full_b);
 
     FontWeight saved_fw;
     FontSize saved_fs;
@@ -294,10 +296,8 @@ bool askModalText (const char *title, const char *prompt, char text[], size_t ma
             drawStringInBox ("Paste", modal_paste_b, true, RA8875_CYAN);
             StackMalloc paste_mem (max_len + 100);
             char *paste_buf = (char *) paste_mem.getMem();
-            bool got_clip = false;
-#if defined(_IS_ANDROID)
-            got_clip = android_get_clipboard (paste_buf, max_len + 100);
-#endif
+            bool got_clip = hamclock_get_clipboard_hook
+                            && hamclock_get_clipboard_hook (paste_buf, max_len + 100);
             if (got_clip) {
                 strTrimAll (paste_buf);
                 for (int i = 0; paste_buf[i] != '\0'; i++) {
@@ -378,6 +378,7 @@ bool askModalText (const char *title, const char *prompt, char text[], size_t ma
     }
 
     // restore screen backing store
+    menuCoverBox (prev_cover);
     if (!tft.setBackingStore (backing_store, 0, 0, tft.width(), tft.height()))
         fatalError ("mem pixel restore failed in askModalText");
     selectFontStyle (saved_fw, saved_fs);

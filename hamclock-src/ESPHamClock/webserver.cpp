@@ -4,29 +4,14 @@
 
 #include "HamClock.h"
 #include <map>
+#include <vector>
 
 
-// platform
-#if defined (_IS_ESP8266)
-const char platform[] = "ESPHamClock";
-#elif defined(_IS_VEGA)
-const char platform[] = "HamClock-vega";
-#elif defined(_IS_ANDROID) || defined(__ANDROID__)
-char platform[32] = "HamClock-android";
-#elif defined(_IS_LINUX_ARMBIAN)
-const char platform[] = "HamClock-armbian";
-#elif defined(_IS_LINUX_RPI)
-const char platform[] = "HamClock-rpi";
-#elif defined(_IS_LINUX)
-const char platform[] = "HamClock-linux";
-#elif defined (_IS_APPLE)
-const char platform[] = "HamClock-apple";
-#elif defined (_IS_FREEBSD)
-const char platform[] = "HamClock-FreeBSD";
-#elif defined (_IS_NETBSD)
-const char platform[] = "HamClock-NetBSD";
+// platform (Android mutates this at runtime to "HamClock-amazon" on Fire/Amazon devices)
+#if defined(_IS_ANDROID)
+char platform[32] = HC_PLATFORM_NAME;
 #else
-const char platform[] = "HamClock-UNIX";
+const char platform[] = HC_PLATFORM_NAME;
 #endif
 
 
@@ -690,7 +675,7 @@ static bool getWiFiDEDXInfo_helper (WiFiClient &client, char line[], size_t line
     StackMalloc wxi_mem(sizeof(WXInfo));
     WXInfo *wip = (WXInfo *) wxi_mem.getMem();
     Message ynot;
-    if (getCurrentWX (ll, want_de, wip, ynot)) {
+    if (getCurrentWX (ll, &ll == &de_ll, wip, ynot)) {
         float x;
 
         x = showTempC() ? wip->temperature_c : CEN2FAH(wip->temperature_c);
@@ -1190,9 +1175,10 @@ static bool getWiFiConfig (WiFiClient &client, char *unused_line, size_t line_le
     if (findPaneForChoice(PLOT_CH_PSK) != PANE_NONE) {
         bool ispsk = (psk_mask & PSKMB_SRCMASK) == PSKMB_PSK;
         bool iswspr = (psk_mask & PSKMB_SRCMASK) == PSKMB_WSPR;
-        snprintf (buf, sizeof(buf), "%s DE %s using %s\n", 
+        snprintf (buf, sizeof(buf), "%s %s %s using %s\n",
                             psk_mask & PSKMB_OFDE ? "of" : "by",
-                            psk_mask & PSKMB_CALL ? "call" : "grid",
+                            getPSKWatching() ? psk_call : "DE",
+                            psk_mask & PSKMB_CALL || getPSKWatching() ? "call" : "grid",
                             (ispsk ? "PSK" : (iswspr ? "WSPR" : "RBN")));
     } else {
         strcpy (buf, "off\n");
@@ -2732,23 +2718,6 @@ void antennas_supported_values (
   out:
     compat_client.stop();
     return;
-}
-
-
-/*
- * remote command to serve the mobile dashboard
- */
-
-static bool getWiFiDashboardGui (WiFiClient &client, char line[], size_t line_len)
-{
-    client.println ("HTTP/1.0 200 OK");
-    sendUserAgent (client);
-    client.println ("Content-Type: text/html; charset=utf-8");
-    client.println ("Cache-Control: no-store");
-    client.println ("Connection: close\r\n");
-    client.print (dashboard_html);
-    Serial.printf ("Served dashboard.html\n");
-    return (true);
 }
 
 
@@ -4515,15 +4484,6 @@ static bool setWiFiTouch (WiFiClient &client, char line[], size_t line_len)
         return (false);
     }
 
-#ifdef _NO_IN_MAP_TOUCH         // why did we ever prevent this?
-    // require x and y outside map_b
-    SCoord s = {(uint16_t)x, (uint16_t)y};
-    if (inBox (s, map_b)) {
-        snprintf (line, line_len, "touch coords must be outside the map");
-        return (false);
-    }
-#endif
-
     // inform checkTouch() to use wifi_tt_s; it will reset
     wifi_tt_s.x = x;
     wifi_tt_s.y = y;
@@ -4888,12 +4848,13 @@ static bool setWiFiScreenLock (WiFiClient &client, char line[], size_t line_len)
 /* change the live spots configuration
  *   spot=of|by&what=call|grid&show=maxdist|counts&data=psk|wspr|rbn&age=mins
  *   &bands=all|160,...,2,2200,630,4,23 (2200/630/4/23 mutually exclusive)
+ *   &call=XXX to watch another call, eg KC4AAA-2, implies what=call; call= or call=DE for DE's own
  */
 static bool setWiFiLiveSpots (WiFiClient &client, char line[], size_t line_len)
 {
     // handy names -- N.B. keep in sync!
     enum {
-        _LS_SPOT, _LS_WHAT, _LS_DATA, _LS_BANDS, _LS_AGE, _LS_SHOW, _LS_PATH
+        _LS_SPOT, _LS_WHAT, _LS_DATA, _LS_BANDS, _LS_AGE, _LS_SHOW, _LS_PATH, _LS_CALL
     };
 
     WebArgs wa;
@@ -4905,10 +4866,12 @@ static bool setWiFiLiveSpots (WiFiClient &client, char line[], size_t line_len)
     wa.name[wa.nargs++] = "age";
     wa.name[wa.nargs++] = "show";
     wa.name[wa.nargs++] = "path";
+    wa.name[wa.nargs++] = "call";
 
     const char *usage =
         "spot=of|by&what=call|grid&show=maxdist|counts&data=psk|wspr|rbn&age=mins"
-        "&bands=all|160,...,2,2200,630,4,23 (2200/630/4/23 mutually exclusive, 23=23cm)";
+        "&bands=all|160,...,2,2200,630,4,23 (2200/630/4/23 mutually exclusive, 23=23cm)"
+        "&call=XXX|DE (watch another call, eg KC4AAA-2)";
 
     // parse
     if (!parseWebCommand (wa, line, line_len)) {
@@ -4918,6 +4881,29 @@ static bool setWiFiLiveSpots (WiFiClient &client, char line[], size_t line_len)
 
     // since components are optional we start with the current mask and modify
     uint8_t new_mask = psk_mask;
+
+    // new call to watch, if set. checked here but not engaged until everything else is ok.
+    // N.B. setPSKCall() writes psk_call so try it on a copy first
+    char new_call[NV_CALLSIGN_LEN];
+    quietStrncpy (new_call, psk_call, sizeof(new_call));
+    if (wa.found[_LS_CALL]) {
+        if (!liveSpotsOtherCall()) {
+            strcpy (line, "looking up other calls is off in Setup");
+            return (false);
+        }
+        char old_call[NV_CALLSIGN_LEN];
+        quietStrncpy (old_call, psk_call, sizeof(old_call));
+        char try_call[NV_CALLSIGN_LEN+10];
+        quietStrncpy (try_call, wa.value[_LS_CALL] ? wa.value[_LS_CALL] : "", sizeof(try_call));
+        char ynot[60];
+        bool ok = setPSKCall (try_call, ynot, sizeof(ynot));
+        quietStrncpy (new_call, psk_call, sizeof(new_call));
+        quietStrncpy (psk_call, old_call, sizeof(psk_call));
+        if (!ok) {
+            strncpy (line, ynot, line_len);
+            return (false);
+        }
+    }
 
     if (wa.found[_LS_SPOT]) {
         const char *spot = wa.value[_LS_SPOT];
@@ -5052,10 +5038,10 @@ static bool setWiFiLiveSpots (WiFiClient &client, char line[], size_t line_len)
     // change path, if set
     uint8_t new_path = psk_showpath;
     if (wa.found[_LS_PATH]) {
-        if (strcmp (wa.value[_LS_PATH], "on") == 0)
-            new_dist = 1;
-        else if (strcmp (wa.value[_LS_PATH], "off") == 0)
-            new_dist = 0;
+        if (wa.value[_LS_PATH] && strcmp (wa.value[_LS_PATH], "on") == 0)
+            new_path = 1;
+        else if (wa.value[_LS_PATH] && strcmp (wa.value[_LS_PATH], "off") == 0)
+            new_path = 0;
         else {
             strcpy (line, "path: on or off");
             return (false);
@@ -5064,12 +5050,14 @@ static bool setWiFiLiveSpots (WiFiClient &client, char line[], size_t line_len)
 
     // skip if no changes
     if (psk_mask == new_mask && psk_bands == new_bands && psk_maxage_mins == new_age
-                        && psk_showdist == new_dist && psk_showpath == new_path) {
+                        && psk_showdist == new_dist && psk_showpath == new_path
+                        && strcmp (psk_call, new_call) == 0) {
         strncpy (line, usage, line_len);
         return (false);
     }
 
     // ok - engage
+    quietStrncpy (psk_call, new_call, sizeof(psk_call));
     psk_mask = new_mask;
     psk_bands = new_bands;
     psk_maxage_mins = new_age;
@@ -5212,7 +5200,6 @@ static const CmdTble command_table[] = {
     { "adif.html ",         getWiFiADIFGui,        "upload your ADIF log from a browser" },
     { "parks.html ",        getWiFiParksGui,       "upload your POTA hunted parks CSV from a browser" },
     { "antennas.html ",     getWiFiAntennasGui,    "antennas widget to administer antenna information" },	
-    { "dashboard.html ",    getWiFiDashboardGui,   "mobile dashboard for HamClock REST data" },
     { "get_adif.txt ",      getWiFiADIFStatus,     "get ADIF log status" },
     { "get_antennas.txt ",  getWiFiAntennas,       "Get antenna information from hamclock and backend" },
     { "get_aprs.txt ",      getWiFiAPRS,           "get nearby APRS stations" },
@@ -5457,23 +5444,69 @@ static void serveRemote(WiFiClient &client, bool ro)
     }
 }
 
+// Accepted REST clients waiting for their first request bytes so idle browser preconnects
+// neither stall the main loop nor receive unsolicited HTTP 400 responses.
+struct PendingRestClient {
+    WiFiClient client;
+    uint32_t accepted_ms;
+};
+static std::vector<PendingRestClient> pending_rest;
+static const size_t MAX_PENDING_REST = 16;
+static const uint32_t PENDING_REST_IDLE_MS = 30000;
+
+static void clearPendingRestClients()
+{
+    for (size_t i = 0; i < pending_rest.size(); i++)
+        pending_rest[i].client.stop();
+    pending_rest.clear();
+}
+
 /* check if someone is trying to tell/ask us something.
  * N.B, all such commands bypass the password system.
  */
 void checkWebServer(bool ro)
 {
-    if (restful_server) {
-        // not crazy fast
-        static uint32_t ws_ms;
-        if (timesUp (&ws_ms, 250)) {
-            WiFiClient client = restful_server->available();
-            if (client) {
-                bypass_pw = true;
-                serveRemote(client, ro);
-                bypass_pw = false;
-                client.stop();
-            }
+    if (!restful_server)
+        return;
+
+    // Poll gently when idle, faster when connections are waiting or preconnected.
+    static uint32_t ws_ms;
+    uint32_t poll_ms = pending_rest.empty() ? 50 : 10;
+    if (!timesUp (&ws_ms, poll_ms))
+        return;
+
+    uint32_t now_ms = millis();
+
+    // Accept any queued connections without blocking on idle preconnects.
+    for (size_t n_acc = 0; n_acc < MAX_PENDING_REST; n_acc++) {
+        WiFiClient c = restful_server->available();
+        if (!c)
+            break;
+        if (pending_rest.size() >= MAX_PENDING_REST) {
+            pending_rest.front().client.stop();
+            pending_rest.erase(pending_rest.begin());
         }
+        pending_rest.push_back({c, now_ms});
+    }
+
+    // Drop closed or stale idle sockets silently; service the first socket with incoming bytes.
+    for (size_t i = 0; i < pending_rest.size(); ) {
+        if (pending_rest[i].client.available(0) > 0) {
+            WiFiClient ready = pending_rest[i].client;
+            pending_rest.erase(pending_rest.begin() + i);
+            bypass_pw = true;
+            serveRemote(ready, ro);
+            bypass_pw = false;
+            ready.stop();
+            break;
+        }
+        if (!pending_rest[i].client.connected()
+                || (uint32_t)(now_ms - pending_rest[i].accepted_ms) >= PENDING_REST_IDLE_MS) {
+            pending_rest[i].client.stop();
+            pending_rest.erase(pending_rest.begin() + i);
+            continue;
+        }
+        i++;
     }
 }
 
@@ -5482,6 +5515,8 @@ void checkWebServer(bool ro)
  */
 void initWebServer()
 {
+    clearPendingRestClients();
+
     if (restful_port < 0) {
         tftMsg (true, 0, "RESTful API service is disabled");
         return;

@@ -386,9 +386,14 @@ static void *daemon_worker(void *arg) {
     cached_data_dir = dargs->dataDir;
     our_dir = dargs->dataDir + "/";
 
-    // Preset NTP to Computer (OS) time if unconfigured
+    // Preset NTP to Computer (OS) time if unconfigured, without overriding GPSD/NMEA time
+    // (setup.cpp stores NV_NTPSET=0 / NTPSC_NO when GPSD or NMEA time bit 0x1 is enabled).
     uint8_t ntp_val = 0;
-    if (!NVReadUInt8(NV_NTPSET, &ntp_val) || ntp_val == 0) {
+    uint8_t gpsd_use = 0;
+    uint8_t nmea_use = 0;
+    bool using_gps_time = (NVReadUInt8(NV_USEGPSD, &gpsd_use) && (gpsd_use & 0x1))
+                       || (NVReadUInt8(NV_USENMEA, &nmea_use) && (nmea_use & 0x1));
+    if (!NVReadUInt8(NV_NTPSET, &ntp_val) || (ntp_val == 0 && !using_gps_time)) {
         NVWriteUInt8(NV_NTPSET, 2); // NTPSC_OS ("Computer")
         LOGI("Preset NTP to Computer (OS) time");
     }
@@ -445,8 +450,6 @@ static void *daemon_worker(void *arg) {
     std::string roVal = std::to_string(dargs->roPort);
     std::string restFlag = "-e";
     std::string restVal = std::to_string(dargs->restPort);
-    std::string throtFlag = "-t";
-    std::string throtVal = "80";
     std::string skipFlag = "-k";
     std::string bFlag = "-b";
     std::string bVal = dargs->backendHost;
@@ -475,8 +478,6 @@ static void *daemon_worker(void *arg) {
     argv.push_back(const_cast<char *>(roVal.c_str()));
     argv.push_back(const_cast<char *>(restFlag.c_str()));
     argv.push_back(const_cast<char *>(restVal.c_str()));
-    argv.push_back(const_cast<char *>(throtFlag.c_str()));
-    argv.push_back(const_cast<char *>(throtVal.c_str()));
 
     if (!forceSetup && !countdownSetup) {
         argv.push_back(const_cast<char *>(skipFlag.c_str()));
@@ -701,9 +702,32 @@ extern "C" void android_open_url(const char *url) {
     }
 }
 
-extern "C" bool android_connect_http(const char *cmd, int *read_fd) {
+static void android_restart_hook(char *argv[]) {
+    bool minus_K = false;
+    for (int i = 1; argv && argv[i] != nullptr; i++) {
+        if (strcmp(argv[i], "-K") == 0)
+            minus_K = true;
+    }
+    android_request_restart(minus_K);
+    for (;;)
+        usleep(1000000);
+}
+
+extern "C" bool platform_connect_http(const char *cmd, int *read_fd);
+
+static struct InstallAndroidHooks {
+    InstallAndroidHooks() {
+        hamclock_restart_hook = android_restart_hook;
+        hamclock_exit_hook = android_request_exit;
+        hamclock_open_url_hook = android_open_url;
+        hamclock_get_clipboard_hook = android_get_clipboard;
+        hamclock_connect_http_hook = platform_connect_http;
+    }
+} install_android_hooks;
+
+extern "C" bool platform_connect_http(const char *cmd, int *read_fd) {
     if (!cmd || !read_fd) return false;
-    LOGI("android_connect_http parsing command: %s", cmd);
+    LOGI("platform_connect_http parsing command: %s", cmd);
 
     std::string cmdStr(cmd);
     std::string url;
@@ -725,7 +749,7 @@ extern "C" bool android_connect_http(const char *cmd, int *read_fd) {
     }
 
     if (url.empty()) {
-        LOGE("android_connect_http: No URL found in command: %s", cmd);
+        LOGE("platform_connect_http: No URL found in command: %s", cmd);
         return false;
     }
 
@@ -769,12 +793,12 @@ extern "C" bool android_connect_http(const char *cmd, int *read_fd) {
 
     int pipefds[2];
     if (pipe(pipefds) != 0) {
-        LOGE("android_connect_http: pipe failed: %s", strerror(errno));
+        LOGE("platform_connect_http: pipe failed: %s", strerror(errno));
         return false;
     }
 
     if (!g_jvm || !g_native_class || !g_fetch_url_method) {
-        LOGE("android_connect_http: JNI not initialized");
+        LOGE("platform_connect_http: JNI not initialized");
         close(pipefds[0]);
         close(pipefds[1]);
         return false;
@@ -789,7 +813,7 @@ extern "C" bool android_connect_http(const char *cmd, int *read_fd) {
     }
 
     if (!env) {
-        LOGE("android_connect_http: could not attach to JVM");
+        LOGE("platform_connect_http: could not attach to JVM");
         close(pipefds[0]);
         close(pipefds[1]);
         return false;
@@ -799,7 +823,7 @@ extern "C" bool android_connect_http(const char *cmd, int *read_fd) {
     jstring jUserAgent = userAgent.empty() ? nullptr : env->NewStringUTF(userAgent.c_str());
     jstring jHeader = header.empty() ? nullptr : env->NewStringUTF(header.c_str());
 
-    LOGI("android_connect_http: Dispatching fetch for URL %s (writeFd=%d, readFd=%d)", url.c_str(), pipefds[1], pipefds[0]);
+    LOGI("platform_connect_http: Dispatching fetch for URL %s (writeFd=%d, readFd=%d)", url.c_str(), pipefds[1], pipefds[0]);
     env->CallStaticVoidMethod(g_native_class, g_fetch_url_method, jUrl, jUserAgent, jHeader, (jint)pipefds[1]);
 
     env->DeleteLocalRef(jUrl);

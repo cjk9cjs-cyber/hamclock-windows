@@ -33,7 +33,7 @@
 
 // basic parameters
 // allow setting some/all these in Menu?
-#define MENU_TBM        5               // top and bottom margin -- was 2px, which read as
+#define MENU_TBM        (mm.tbm)        // top and bottom margin -- was 2px, which read as
                                         // cramped once longer item lists (eg pane choice, now
                                         // 25 items) made menus tall enough for the tight margin
                                         // to be visually obvious. Deliberately a small, uniform
@@ -42,14 +42,46 @@
                                         // boxes already well over 100px tall, and doesn't touch
                                         // width at all, unlike the column-count approach that
                                         // caused this menu to overlap neighboring panes.
-#define MENU_RM         2               // right margin
-#define MENU_RH         11              // row height, includes room for MENU_TEXT cursor
-#define MENU_IS         6               // indicator size
-#define MENU_BB         5               // ok/cancel button horizontal border
-#define MENU_BDX        2               // ok/cancel button text horizontal offset
-#define MENU_BG         2               // ok/cancel button text vertical gap
-#define MENU_BDROP      2               // text cursor drop below top of box
-#define MENU_FW         6               // MENU_TEXT font width
+/* the remaining layout constants are metrics that are fixed at their normal 800x480 values except while
+ * runMenu() is showing a "big dialog", ie, when bigDialogs() is true and the menu fits that layout.
+ */
+#define MENU_MAXBIGCOLS 8       // most columns in a big dialog
+
+typedef struct {
+    uint16_t rm;                // right margin
+    uint16_t rh;                // row height, includes room for MENU_TEXT cursor
+    uint16_t is;                // indicator size
+    uint16_t bb;                // ok/cancel button horizontal border
+    uint16_t bdx;               // ok/cancel button text horizontal offset
+    uint16_t bg;                // ok/cancel button text vertical gap
+    uint16_t bdrop;             // text drop below top of box: cursor y for FAST_FONT, baseline for SMALL_FONT
+    uint16_t fw;                // MENU_TEXT font width
+    uint16_t tbm;               // top and bottom margin
+    uint16_t indent_k;          // multiplier for MenuItem.indent
+    bool big;                   // true if big dialog font and layout
+    uint16_t tblrows;           // big only: rows in the tallest table column
+    uint16_t ncols;             // big only: number of table columns
+    uint16_t col_first[MENU_MAXBIGCOLS];    // big only: index of first table cell in each column
+} MenuMetrics;
+
+#define MENU_BIG_RH_MIN 38      // smallest row height of a big dialog: SMALL_FONT is 33 pixels high, plus spacing
+#define MENU_BIG_RH_MAX 56      // largest row height of a big dialog, so short menus don't get silly
+#define MENU_BIG_ASC    24      // SMALL_FONT pixels above baseline
+#define MENU_BIG_HGT    33      // SMALL_FONT pixels above plus below baseline
+
+static const MenuMetrics mm_normal = {2, 11, 6, 5, 2, 2, 2, 6, 5, 1, false, 0, 0, {0}};
+static const MenuMetrics mm_big    = {6, MENU_BIG_RH_MIN, 18, 10, 6, 6, 26, 6, 8, 3, true, 0, 0, {0}};
+static MenuMetrics mm = mm_normal;
+
+#define MENU_RM         (mm.rm)
+#define MENU_RH         (mm.rh)
+#define MENU_IS         (mm.is)
+#define MENU_BB         (mm.bb)
+#define MENU_BDX        (mm.bdx)
+#define MENU_BG         (mm.bg)
+#define MENU_BDROP      (mm.bdrop)
+#define MENU_FW         (mm.fw)
+#define MENU_IND(mi)    ((uint16_t)((mi).indent * mm.indent_k))
 #define MENU_CD         2               // cursor rows below text baseline
 #define MENU_TIMEOUT    MENU_TO         // timeout, millis
 #define MENU_FGC        RA8875_WHITE    // normal foreground color
@@ -67,7 +99,7 @@
  * N.B. must agree with pb's created in runMenu()
  */
 #define MENU_LX(pb)     (pb.x)                                          // MenuText label x, pixels
-#define MENU_LW(mi)     ((uint16_t)((mi.textf->l_mem-1)*MENU_FW))       // MenuText label width, pixels
+#define MENU_LW(mi)     menuLabelW(mi)                                  // MenuText label width, pixels
 #define MENU_TX(pb,mi)  (MENU_LX(pb) + MENU_LW(mi))                     // MenuText text x, pixels
 #define MENU_TW(pb,mi)  (pb.w - MENU_LW(mi))                            // MenuText text width, pixels
 
@@ -75,6 +107,78 @@
 // menu whose items are currently being drawn by runMenu(), if any -- lets menuDrawItem() find the
 // optional MenuInfo.label_bgs entry for an item without changing its public signature.
 static const MenuInfo *label_menu;
+
+/* pack n table cells into columns of at most R rows each, preferring to start a new column at a section
+ * label rather than split a section across columns. set first[] to the index of the first cell in each
+ * column and *max_len to the length of the longest. set *split true if any section had to be split because
+ * it was longer than a column. return the number of columns, or 0 if it takes more than max_cols.
+ */
+static int menuPackCols (const bool *is_label, int n, int R, int max_cols, uint16_t *first, int *max_len, bool *split)
+{
+    int nc = 0;
+    *split = false;
+    int start = 0;
+    *max_len = 0;
+    while (start < n) {
+        if (nc >= max_cols)
+            return (0);
+        int end = start + R;
+        if (end >= n) {
+            end = n;
+        } else {
+            // look back from the cell that would start the next column for a section label to start it
+            int j;
+            for (j = end; j > start; j--) {
+                if (is_label[j]) {
+                    end = j;
+                    break;
+                }
+            }
+            if (j == start)
+                *split = true;          // no section label to break at
+        }
+        first[nc++] = start;
+        if (end - start > *max_len)
+            *max_len = end - start;
+        start = end;
+    }
+    return (nc);
+}
+
+/* select the font used by menu items
+ */
+static void menuSelectFont (void)
+{
+    if (mm.big)
+        selectFontStyle (LIGHT_FONT, SMALL_FONT);
+    else
+        selectFontStyle (LIGHT_FONT, FAST_FONT);
+}
+
+/* for the pane accordion picker in plotmgmnt.cpp, which draws its own rows via menuDrawItem():
+ * menuBigEnter() switches menuDrawItem() to big metrics if the Big dialogs setting is on and returns the
+ * row height to use, or 0 if not big. menuBigLeave() restores normal. menuUseFont() selects the item font.
+ */
+#define ACC_BIG_RH 44
+int menuBigEnter (void)
+{
+    if (!bigDialogs())
+        return (0);
+    mm = mm_big;
+    mm.rh = ACC_BIG_RH;
+    mm.bdrop = (ACC_BIG_RH - MENU_BIG_HGT)/2 + MENU_BIG_ASC;
+    return (ACC_BIG_RH);
+}
+
+void menuBigLeave (void)
+{
+    mm = mm_normal;
+}
+
+void menuUseFont (void)
+{
+    menuSelectFont();
+}
 
 /* print txt at x,y, first painting the item's label_bg behind it, if it has one.
  */
@@ -95,8 +199,56 @@ static void menuPrintLabel (const MenuItem &mi, uint16_t x, uint16_t y, const ch
     tft.setTextColor (MENU_FGC);
 }
 
+/* MenuText label width, pixels. a big dialog uses the proportional menu font, so measure it then.
+ */
+static uint16_t menuLabelW (const MenuItem &mi)
+{
+    if (!mm.big)
+        return ((uint16_t)((mi.textf->l_mem-1)*MENU_FW));
+    menuSelectFont();
+    return (getTextWidth (mi.textf->label) + MENU_IS/2);
+}
+
+/* width of the first n chars of s in the current font, pixels
+ */
+static uint16_t menuTextW (const char *s, int n)
+{
+    std::string sub (s, n);
+    return (getTextWidth (sub.c_str()));
+}
+
+/* how many leading chars of s fit within w pixels in the current font
+ */
+static int menuTextFit (const char *s, int w)
+{
+    int n = strlen (s);
+    while (n > 0 && menuTextW (s, n) > w)
+        n--;
+    return (n);
+}
+
 static const char ok_label[] = "Ok";
 static const char cancel_label[] = "Cancel";
+
+/* in a big dialog, show button b with its label as pressed, white with black text, for long enough that
+ * the live web sends it too, so a tap visibly lands before the menu closes.
+ */
+#define MENU_PRESS_MS   250
+void menuShowPressed (const SBox &b, const char *label)
+{
+    if (!mm.big)
+        return;
+    fillSBox (b, RA8875_WHITE);
+    menuSelectFont();
+    tft.setTextColor (RA8875_BLACK);
+    uint16_t w = getTextWidth (label);
+    tft.setCursor (b.x + (b.w > w ? (b.w - w)/2 : MENU_BDX), b.y + MENU_BDROP);
+    tft.print (label);
+    tft.setTextColor (MENU_FGC);
+    if (boxesOverlap (b, map_b))
+        tft.drawPR();
+    wdDelay (MENU_PRESS_MS);
+}
 
 /* draw text and optionally the label and/or cursor for the given MenuItem in the given box.
  * N.B. mi is assumed to be of type MENU_TEXT.
@@ -135,11 +287,21 @@ static void drawMenuText (const MenuItem &mi, const SBox &pb, bool draw_label, b
         tfp->w_pos = tfp->c_pos;
 
     // check right end: insure cursor is both within the string and within the text window
-    int t_n = MENU_TW(pb,mi)/MENU_FW;
     if (tfp->c_pos > t_len)
         tfp->c_pos = t_len;
-    if (tfp->c_pos > tfp->w_pos + t_n - 1)
-        tfp->w_pos = tfp->c_pos - t_n + 1;
+    int t_n;
+    uint16_t cur_w = mm.big ? getTextWidth ("n") : MENU_FW;     // cursor cell width
+    if (mm.big) {
+        // proportional font: slide the window right until text up to and including the cursor cell fits
+        while (tfp->w_pos < tfp->c_pos
+                    && menuTextW (tfp->text + tfp->w_pos, tfp->c_pos - tfp->w_pos) + cur_w > MENU_TW(pb,mi))
+            tfp->w_pos++;
+        t_n = menuTextFit (tfp->text + tfp->w_pos, MENU_TW(pb,mi));
+    } else {
+        t_n = MENU_TW(pb,mi)/MENU_FW;
+        if (tfp->c_pos > tfp->w_pos + t_n - 1)
+            tfp->w_pos = tfp->c_pos - t_n + 1;
+    }
 
     // print starting at w_pos
     tft.setCursor (MENU_TX(pb,mi), pb.y + MENU_BDROP);
@@ -147,9 +309,15 @@ static void drawMenuText (const MenuItem &mi, const SBox &pb, bool draw_label, b
 
     // draw cursor if desired (already erased above)
     if (draw_cursor) {
-        uint16_t c_x = MENU_TX(pb,mi) + MENU_FW*(tfp->c_pos-tfp->w_pos);
-        uint16_t c_y = pb.y + pb.h - MENU_CD;
-        tft.drawLine (c_x, c_y, c_x + MENU_FW, c_y, MENU_FOCC);
+        uint16_t c_x, c_y;
+        if (mm.big) {
+            c_x = MENU_TX(pb,mi) + menuTextW (tfp->text + tfp->w_pos, tfp->c_pos - tfp->w_pos);
+            c_y = pb.y + MENU_BDROP + MENU_CD + 1;              // MENU_BDROP is the baseline here
+        } else {
+            c_x = MENU_TX(pb,mi) + MENU_FW*(tfp->c_pos-tfp->w_pos);
+            c_y = pb.y + pb.h - MENU_CD;
+        }
+        tft.drawLine (c_x, c_y, c_x + cur_w, c_y, MENU_FOCC);
     }
 }
 
@@ -160,7 +328,7 @@ static void drawMenuTextMsg (const MenuItem &mi, const SBox &pb, const char *msg
     // overlay the given msg
     tft.fillRect (MENU_TX(pb,mi), pb.y, MENU_TW(pb,mi), pb.h, MENU_BGC);
     tft.setCursor (MENU_TX(pb,mi), pb.y + MENU_BDROP);
-    selectFontStyle (LIGHT_FONT, FAST_FONT);
+    menuSelectFont();
     tft.setTextColor(MENU_ERRC);
     tft.print (msg);
 
@@ -179,7 +347,7 @@ static void drawMenuTextMsg (const MenuItem &mi, const SBox &pb, const char *msg
 void menuDrawItem (const MenuItem &mi, const SBox &pb, bool draw_label, bool kb_focus)
 {
     // N.B. updateClocks can change font!
-    selectFontStyle (LIGHT_FONT, FAST_FONT);
+    menuSelectFont();
     tft.setTextColor (MENU_FGC);
 
     // prepare a copy of the label without underscores if drawing
@@ -199,7 +367,7 @@ void menuDrawItem (const MenuItem &mi, const SBox &pb, bool draw_label, bool kb_
 
     case MENU_LABEL:
         if (draw_label) {
-            tft.setCursor (pb.x + mi.indent, pb.y + MENU_BDROP);
+            tft.setCursor (pb.x + MENU_IND(mi), pb.y + MENU_BDROP);
             tft.print (no__copy);
         }
         drawSBox (pb, kb_focus ? MENU_FOCC : MENU_BGC);
@@ -212,7 +380,7 @@ void menuDrawItem (const MenuItem &mi, const SBox &pb, bool draw_label, bool kb_
             // outline down-pointing triangle (U+25BD look-alike) instead of the round radio
             // dot: this row navigates into another menu rather than making a final choice,
             // so it needs a visibly different indicator than a plain single-pick list item.
-            uint16_t tx0 = pb.x + mi.indent, ty0 = pb.y + (MENU_RH-MENU_IS)/2;
+            uint16_t tx0 = pb.x + MENU_IND(mi), ty0 = pb.y + (MENU_RH-MENU_IS)/2;
             uint16_t tx1 = tx0 + MENU_IS,    ty1 = ty0;
             uint16_t tx2 = tx0 + MENU_IS/2,  ty2 = ty0 + MENU_IS;
             if (mi.set)
@@ -222,13 +390,13 @@ void menuDrawItem (const MenuItem &mi, const SBox &pb, bool draw_label, bool kb_
                 tft.drawTriangle (tx0, ty0, tx1, ty1, tx2, ty2, MENU_FGC);
             }
         } else if (mi.set)
-            tft.fillCircle (pb.x + mi.indent + MENU_IS/2, pb.y + MENU_RH/2, MENU_IS/2, MENU_FGC);
+            tft.fillCircle (pb.x + MENU_IND(mi) + MENU_IS/2, pb.y + MENU_RH/2, MENU_IS/2, MENU_FGC);
         else {
-            tft.fillCircle (pb.x + mi.indent + MENU_IS/2, pb.y + MENU_RH/2, MENU_IS/2, MENU_BGC);
-            tft.drawCircle (pb.x + mi.indent + MENU_IS/2, pb.y + MENU_RH/2, MENU_IS/2, MENU_FGC);
+            tft.fillCircle (pb.x + MENU_IND(mi) + MENU_IS/2, pb.y + MENU_RH/2, MENU_IS/2, MENU_BGC);
+            tft.drawCircle (pb.x + MENU_IND(mi) + MENU_IS/2, pb.y + MENU_RH/2, MENU_IS/2, MENU_FGC);
         }
         if (draw_label) {
-            menuPrintLabel (mi, pb.x + mi.indent + MENU_IS + MENU_IS/2, pb.y + MENU_BDROP, no__copy);
+            menuPrintLabel (mi, pb.x + MENU_IND(mi) + MENU_IS + MENU_IS/2, pb.y + MENU_BDROP, no__copy);
         }
         drawSBox (pb, kb_focus ? MENU_FOCC : MENU_BGC);
         break;
@@ -236,13 +404,13 @@ void menuDrawItem (const MenuItem &mi, const SBox &pb, bool draw_label, bool kb_
     case MENU_AL1OFN:   // fallthru
     case MENU_TOGGLE:
         if (mi.set)
-            tft.fillRect (pb.x + mi.indent, pb.y + (MENU_RH-MENU_IS)/2, MENU_IS, MENU_IS, MENU_FGC);
+            tft.fillRect (pb.x + MENU_IND(mi), pb.y + (MENU_RH-MENU_IS)/2, MENU_IS, MENU_IS, MENU_FGC);
         else {
-            tft.fillRect (pb.x + mi.indent, pb.y + (MENU_RH-MENU_IS)/2, MENU_IS, MENU_IS, MENU_BGC);
-            tft.drawRect (pb.x + mi.indent, pb.y + (MENU_RH-MENU_IS)/2, MENU_IS, MENU_IS, MENU_FGC);
+            tft.fillRect (pb.x + MENU_IND(mi), pb.y + (MENU_RH-MENU_IS)/2, MENU_IS, MENU_IS, MENU_BGC);
+            tft.drawRect (pb.x + MENU_IND(mi), pb.y + (MENU_RH-MENU_IS)/2, MENU_IS, MENU_IS, MENU_FGC);
         }
         if (draw_label) {
-            menuPrintLabel (mi, pb.x + mi.indent + MENU_IS + MENU_IS/2, pb.y + MENU_BDROP, no__copy);
+            menuPrintLabel (mi, pb.x + MENU_IND(mi) + MENU_IS + MENU_IS/2, pb.y + MENU_BDROP, no__copy);
         }
         drawSBox (pb, kb_focus ? MENU_FOCC : MENU_BGC);
         break;
@@ -336,7 +504,7 @@ static void drawMenuFooter (MenuInfo &menu)
         else
             n_table++;
     }
-    int n_tblrows = (n_table + menu.n_cols - 1)/menu.n_cols;
+    int n_tblrows = mm.big ? mm.tblrows : (n_table + menu.n_cols - 1)/menu.n_cols;
 
     char buf[64];
     if (menu.footer_live_count) {
@@ -363,7 +531,7 @@ static void drawMenuFooter (MenuInfo &menu)
     fillSBox (fbox, MENU_BGC);         // erase whatever was there before -- the new count
                                         // may be shorter than the old one, would otherwise
                                         // leave stale trailing characters behind
-    selectFontStyle (LIGHT_FONT, FAST_FONT);
+    menuSelectFont();
     tft.setTextColor (menu.footer_color ? menu.footer_color : MENU_FGC);
     tft.setCursor (fbox.x + MENU_RM, fy + MENU_BDROP);
     tft.print (buf);
@@ -725,6 +893,9 @@ static int tapNavigation (MenuInfo &menu, SBox *pick_boxes, int m_index, const S
  */
 static bool menuStateOk (MenuInfo &menu)
 {
+    if (menu.ok_check && !menu.ok_check (&menu))
+        return (false);
+
     // check each group that contains at least one MENU_AL1OFN
     for (int i = 0; i < menu.n_items; i++) {
         if (menu.items[i].type == MENU_AL1OFN) {
@@ -748,6 +919,16 @@ static const SBox *active_menu_box;
 bool menuOverlaps (const SBox &box)
 {
     return active_menu_box != nullptr && boxesOverlap (*active_menu_box, box);
+}
+
+/* note that a popup drawn without runMenu() now covers box, so menuOverlaps() sees it, eg the live web
+ * connection counter is not drawn over it. call again with the returned box when the popup closes.
+ */
+const SBox *menuCoverBox (const SBox *box)
+{
+    const SBox *prev = active_menu_box;
+    active_menu_box = box;
+    return (prev);
 }
 
 /* operate the given menu until ok, cancel or timeout.
@@ -783,15 +964,136 @@ bool runMenu (MenuInfo &menu)
             n_mt++;
         } else {
             // set width in accord with how menuDrawItem() draws the item
-            int w = mi.label ? getTextWidth(mi.label) + mi.indent + 3*MENU_IS/2 : 0;
+            int w = mi.label ? getTextWidth(mi.label) + MENU_IND(mi) + 3*MENU_IS/2 : 0;
             if (w > widest)
                 widest = w;
             n_table++;                                  // MENU_TEXT is not part of table
         }
     }
 
+    // restore the caller's MenuInfo and the normal metrics on every way out of here if we go big
+    struct BigGuard {
+        MenuInfo &m;
+        SBox saved_b;
+        int saved_ncols;
+        bool saved_fit;
+        bool big;
+        BigGuard (MenuInfo &mi) : m(mi), saved_b(mi.menu_b), saved_ncols(mi.n_cols), saved_fit(mi.fit_cols), big(false) {}
+        ~BigGuard() {
+            if (big) {
+                m.menu_b = saved_b;
+                m.n_cols = saved_ncols;
+                m.fit_cols = saved_fit;
+            }
+            mm = mm_normal;
+        }
+    } big_guard (menu);
+
+    // Big dialog: if enabled, use the SMALL_FONT with tall rows across the full width, as many columns
+    // as needed to fit the height, then a full width row for each MENU_TEXT. Any menu that would not fit,
+    // even at the minimum row height, stays normal.
+    if (bigDialogs() && n_table > 0) {
+
+        const int W = tft.width();
+        const int H = tft.height();
+        const int n_foot = menu.footer_text ? 1 : 0;
+
+        // measure with the big font
+        mm = mm_big;
+        menuSelectFont();
+        int bw = 0;
+        for (int i = 0; i < menu.n_items; i++) {
+            MenuItem &mi = menu.items[i];
+            if (mi.type == MENU_IGNORE)
+                continue;
+            int w = mi.label ? getTextWidth(mi.label) + MENU_IND(mi) + 3*MENU_IS/2 : 0;
+            if (mi.label && menu.label_bgs)
+                w += 3;
+            if (w > bw)
+                bw = w;
+        }
+
+        // rows available for the table, leaving room for margins, footer and the ok/cancel row, and
+        // 2 pixels of slack so runMenu() never thinks the box spills off the screen.
+        int max_rows = (H - 2 - 2*mm.tbm - mm.bg)/mm.rh - 1 - n_foot - n_mt;
+
+        // most columns that fit across the screen
+        int max_cols = (W - 3 - mm.rm)/(bw > 0 ? bw : 1);
+        if (max_cols > MENU_MAXBIGCOLS)
+            max_cols = MENU_MAXBIGCOLS;
+
+        // which table cells are section labels
+        StackMalloc lbl_mem (n_table + 1);
+        bool *is_label = (bool *) lbl_mem.getMem();
+        int cell = 0;
+        for (int i = 0; i < menu.n_items; i++) {
+            if (menu.items[i].type != MENU_IGNORE && menu.items[i].type != MENU_TEXT)
+                is_label[cell++] = (menu.items[i].type == MENU_LABEL);
+        }
+        is_label[cell] = false;
+
+        // lay out the columns:
+        //   1. if the caller wants a grid then keep its column count if the rows fit, else
+        //   2. try packing into the fewest rows that fit, breaking at section labels, else
+        //   3. fill evenly.
+        int rows = 0, nc = 0;
+        // a caller's own grid keeps labels beside their items, so its rows may shrink to just clear the font
+        int grid_max_rows = (H - 2 - 2*mm.tbm - mm.bg)/(MENU_BIG_HGT + 2) - 1 - n_foot - n_mt;
+
+        if (max_rows > 0 && max_cols > 0) {
+            if (menu.n_cols > 1 && menu.n_cols <= max_cols && (n_table + menu.n_cols - 1)/menu.n_cols <= grid_max_rows) {
+                nc = menu.n_cols;
+                rows = (n_table + nc - 1)/nc;
+                for (int c = 0; c < nc; c++)
+                    mm.col_first[c] = c*rows;
+            } else {
+                // fewest rows that does not split a section, else fewest rows that fits at all
+                for (int pass = 0; pass < 2 && nc == 0; pass++) {
+                    for (int R = (n_table + max_cols - 1)/max_cols; R <= max_rows && nc == 0; R++) {
+                        bool split;
+                        nc = menuPackCols (is_label, n_table, R, max_cols, mm.col_first, &rows, &split);
+                        if (nc > 0 && pass == 0 && split)
+                            nc = 0;
+                    }
+                }
+                if (nc == 0 && (n_table + max_cols - 1)/max_cols <= max_rows) {
+                    nc = max_cols;
+                    rows = (n_table + nc - 1)/nc;
+                    for (int c = 0; c < nc; c++)
+                        mm.col_first[c] = c*rows;
+                }
+            }
+        }
+
+        if (nc > 0 && rows <= (nc == menu.n_cols ? grid_max_rows : max_rows)) {
+
+            // stretch rows to use the height, within limits, and center the text in each
+            int rh = (H - 2 - 2*mm.tbm - mm.bg)/(rows + n_foot + n_mt + 1);
+            if (rh > MENU_BIG_RH_MAX)
+                rh = MENU_BIG_RH_MAX;
+            mm.rh = rh;
+            mm.bdrop = (rh - MENU_BIG_HGT)/2 + MENU_BIG_ASC;
+            mm.tblrows = rows;
+            mm.ncols = nc;
+
+            // full width, columns of equal width; y is centered once the height is known
+            menu.menu_b.x = 1;
+            menu.menu_b.w = W - 3;
+            menu.n_cols = nc;
+            menu.fit_cols = false;
+            widest = bw;
+            big_guard.big = true;
+
+        } else {
+
+            // does not fit, go back to normal
+            mm = mm_normal;
+            menuSelectFont();
+        }
+    }
+
     // number of rows in each table column
-    int n_tblrows = (n_table + menu.n_cols - 1)/menu.n_cols;
+    int n_tblrows = mm.big ? mm.tblrows : (n_table + menu.n_cols - 1)/menu.n_cols;
 
     // if fitting columns individually, find each column's own widest item, and where each starts.
     // N.B. must agree with how items are assigned to table cells further below.
@@ -806,7 +1108,7 @@ bool runMenu (MenuInfo &menu)
             MenuItem &mi = menu.items[i];
             if (mi.type == MENU_IGNORE || mi.type == MENU_TEXT)
                 continue;
-            int w = mi.label ? getTextWidth(mi.label) + mi.indent + 3*MENU_IS/2 : 0;
+            int w = mi.label ? getTextWidth(mi.label) + MENU_IND(mi) + 3*MENU_IS/2 : 0;
             if (mi.label && menu.label_bgs)
                 w += 3;                                 // room for the colored background around the text
             int c = tc/n_tblrows;
@@ -825,6 +1127,8 @@ bool runMenu (MenuInfo &menu)
 
     // set menu height, +1 for each MENU_TEXT, +1 for an optional footer, +1 for ok/cancel
     menu.menu_b.h = MENU_TBM + (n_tblrows + n_mt + n_footer + 1)*MENU_RH + MENU_TBM + MENU_BG;
+    if (big_guard.big)
+        menu.menu_b.y = (tft.height() - menu.menu_b.h)/2;
 
     // set ok button size, don't know position yet
     uint16_t min_ok_w = getTextWidth (ok_label) + MENU_BDX*2;
@@ -938,9 +1242,19 @@ bool runMenu (MenuInfo &menu)
             menuDrawItem (mi, pb, true, false);
             mt_i++;
         } else if (mi.type != MENU_IGNORE) {
-            int c = tblcell_i/n_tblrows;
+            int c, r;
+            if (mm.big) {
+                // columns can be uneven
+                c = 0;
+                while (c + 1 < (int)mm.ncols && tblcell_i >= (int)mm.col_first[c+1])
+                    c++;
+                r = tblcell_i - mm.col_first[c];
+            } else {
+                c = tblcell_i/n_tblrows;
+                r = tblcell_i%n_tblrows;
+            }
             pb.x = menu.menu_b.x + 1 + (fit && c < menu.n_cols ? col_xs[c] : c*col_w);
-            pb.y = menu.menu_b.y + MENU_TBM + (tblcell_i%n_tblrows)*MENU_RH;
+            pb.y = menu.menu_b.y + MENU_TBM + r*MENU_RH;
             pb.w = fit && c < menu.n_cols ? col_ws[c] : col_w;
             pb.h = MENU_RH;
             menuDrawItem (mi, pb, true, false);
@@ -973,12 +1287,15 @@ bool runMenu (MenuInfo &menu)
     // N.B. code below will CRASH if focus < 0.
     bool is_active_menu = (focus_idx >= 0);
 
+    // a big dialog covers the clocks so don't let them draw over it, but catch them up when we are done
+    bool catch_up_clocks = big_guard.big && menu.update_clocks == UF_CLOCKSOK;
+
     UserInput ui = {
         menu.menu_b,
         UI_UFuncNone,
         UF_UNUSED,
         MENU_TIMEOUT,
-        menu.update_clocks,
+        catch_up_clocks ? UF_NOCLOCKS : menu.update_clocks,
         {0, 0}, TT_NONE, '\0', false, false
     };
 
@@ -1010,8 +1327,15 @@ bool runMenu (MenuInfo &menu)
             }
 
             // finished if still ok
-            if (ok)
+            if (ok) {
+                menuShowPressed (menu.ok_b, ok_label);
                 break;
+            }
+        }
+
+        if (menu.cancel == M_CANCELOK && inBox (ui.tap, cancel_b)) {
+            menuShowPressed (cancel_b, cancel_label);
+            break;
         }
 
         // finished w/o ok if type ESC or tap cancel box or tap anywhere outside the menu box
@@ -1064,6 +1388,10 @@ bool runMenu (MenuInfo &menu)
     if (boxesOverlap (menu.menu_b, map_b))
         tft.drawPR();
 
+    // restored pixels are as old as the menu was so redraw the clocks now
+    if (catch_up_clocks)
+        updateClocks (true);
+
     // record settings
     Serial.printf ("Menu result after %s:\n", ok ? "Ok" : "Cancel");
     for (int i = 0; i < menu.n_items; i++) {
@@ -1085,6 +1413,7 @@ void menuMsg (const SBox &box, uint16_t color, const char *msg)
     uint8_t *backing_store;
     if (!tft.getBackingStore (backing_store, box.x, box.y, box.w, box.h))
         fatalError ("menuMsg '%s' bad pixels capture beneath %d+%d-%dx%d menu", msg, box.x,box.y,box.w,box.h);
+    const SBox *prev_cover = menuCoverBox (&box);
 
     selectFontStyle (LIGHT_FONT, FAST_FONT);
     tft.setCursor (box.x + (box.w - getTextWidth(msg))/2, box.y + box.h/3);
@@ -1094,6 +1423,7 @@ void menuMsg (const SBox &box, uint16_t color, const char *msg)
     tft.print (msg);
     wdDelay(2000);
 
+    menuCoverBox (prev_cover);
     if (!tft.setBackingStore (backing_store, box.x, box.y, box.w, box.h))
         fatalError ("menuMsg '%s' bad pixels restore beneath %d+%d-%dx%d menu", msg, box.x,box.y,box.w,box.h);
 }
@@ -1128,7 +1458,7 @@ void menuRedrawOk (SBox &ok_b, MenuOkState oks)
         break;
     }
 
-    selectFontStyle (LIGHT_FONT, FAST_FONT);
+    menuSelectFont();
     uint16_t ok_txt_w = getTextWidth (ok_label);
     uint16_t ok_tx = ok_b.x + (ok_b.w > ok_txt_w ? (ok_b.w - ok_txt_w)/2 : MENU_BDX);
     tft.setCursor (ok_tx, ok_b.y + MENU_BDROP);

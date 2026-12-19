@@ -27,9 +27,17 @@
 /* version of Arduino WiFiClient that runs on rasp pi
  */
 
+#include <memory>
+
 #include "Arduino.h"
 #include "IPAddress.h"
 #include "timeout.h"
+
+// look up host as IPv4 without blocking long; see WiFiClient.cpp
+extern bool resolveIPv4 (const char *host, int port, struct sockaddr_in *sa);
+
+// whether the most recent WiFiClient::connect() to host, from any thread, failed
+extern bool hostUnreachable (const char *host);
 
 class WiFiClient {
 
@@ -73,11 +81,25 @@ private:
     int next_peek;                          // next peek[] index to use
 
     int connect_to (int sockfd, struct sockaddr *serv_addr, int addrlen, int to_ms);
+    bool connectHost (const char *host, int port);
     int tout (int to_ms, int fd);
     bool pending(int ms);
     void logBuffer (const uint8_t *buf, int nbuf);
     bool m_isPipe;
     FILE* m_pipe;
+
+    // optional transport state (used by wasm/WiFiClient_wasm.cpp)
+    struct Impl;
+    std::shared_ptr<Impl> m_impl;
+    bool wasmConnectCommand (const char *command);
+    bool wasmConnectHost (const char *host, int port);
+    bool wasmStop();
+    bool wasmAvailable (int pending_ms, int *avail_out);
+    bool wasmWrite (const uint8_t *buf, int n, int *written_out);
+    bool wasmPerform();
+    bool relayConnect (const char *host, int port);
+    int relayAvailable (int pending_ms);
+    void relayStop();
 
 };
 

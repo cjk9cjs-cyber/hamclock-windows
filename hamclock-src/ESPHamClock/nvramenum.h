@@ -458,6 +458,16 @@ typedef enum {
     NV_ONTA_SHOWSTATE,              // whether ONTA rows show the 2-letter state/country column;
                                      // when off that width goes to the callsign instead
 
+    // 272
+    NV_BIGDIALOGS,                  // whether menus use the large, full-screen, touch friendly layout
+    NV_MAPBADGES,                   // whether to show the on-map badges (Borders, Fires, WEFAX, Wind, ADS-B)
+    NV_ONTA_REGIONMASK,             // ONTA region filter, bit (1<<ContinentId) per continent shown
+
+    NV_PSK_CALL,                    // Live Spots call to watch instead of DE's own, eg KC4AAA-2;
+                                     // "" means DE's own call, as before this existed
+    NV_PSK_OTHERCALL,               // whether Live Spots may watch NV_PSK_CALL, else always DE
+    NV_SATANIM,                     // whether to animate satellite paths
+
     NV_N
 
 } NV_Name;

@@ -23,6 +23,9 @@
 #include <dirent.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <atomic>
+#include <string>
+#include <vector>
 
 
 #include "ArduinoLib.h"
@@ -374,6 +377,7 @@ extern const char *auxtime_names[AUXT_N];
  * N.B. the entries here must match those in nv_sizes[]
  */
 #include "nvramenum.h"
+#include "continent.h"
 
 #define NV_NONE NV_N            // handy alias
 
@@ -687,6 +691,7 @@ extern void drawWefaxButton(void);      // draw (or blank) the badge
 extern void initWefax(void);            // restore NV state at startup
 extern void runWefaxViewer(void);       // take over map_b showing the chart, until the user leaves
 extern void initCountryBorders(void);   // one-time fetch/load, call once at startup
+extern void checkBordersJobs(void);     // show borders that just finished downloading
 extern void updateCountryBorders(void); // reproject cached data to current pan/zoom/projection
 extern void drawCountryBorders(void);   // draw from the cached, already-projected data
 extern uint8_t lightning_on;            // show lightning strikes overlay
@@ -787,6 +792,7 @@ typedef enum {
     MAPGRID_AZIM,
     MAPGRID_CQZONES,
     MAPGRID_ITUZONES,
+    MAPGRID_NATZ,                       // North American time zones, see natzones.cpp
     MAPGRID_N
 } MapGridStyle;
 extern uint8_t mapgrid_choice;
@@ -797,6 +803,7 @@ extern SBox satname_b;                  // satellite name pick
 extern SBox de_info_b;                  // de info pane
 extern SBox map_b;                      // main map 
 extern SBox view_btn_b;                 // map view menu button
+#define MAPBTN_TEXT_Y(b) ((b).y + ((b).h - 14)/2 + 2)    // FAST_FONT text y centered in a map button
 
 extern SBox motd_btn_b;                 // MOTD mailbox icon (next to UTC button)
 extern SBox userguide_btn_b;            // User Guide book icon (below MOTD icon)
@@ -916,12 +923,15 @@ extern bool inBox (const SCoord &s, const SBox &b);
 extern bool inCircle (const SCoord &s, const SCircle &c);
 extern bool boxesOverlap (const SBox &b1, const SBox &b2);
 extern bool menuOverlaps (const SBox &box);
+extern const SBox *menuCoverBox (const SBox *box);
+extern void menuShowPressed (const SBox &b, const char *label);
 extern void doReboot (bool minus_K, bool minus_0);
 extern void printFreeHeap (const __FlashStringHelper *label);
 extern void getWorstMem (int *heap, int *stack);
 extern void wdDelay(int ms);
 extern bool timesUp (uint32_t *prev, uint32_t dt);
 extern const SCoord raw2appSCoord (const SCoord &s_raw);
+extern bool overGlobe (const SCoord &s);
 extern bool overMap (const SCoord &s);
 extern bool overMap (const SBox &b);
 extern bool overRSS (const SCoord &s);
@@ -1021,6 +1031,7 @@ extern bool recalBMEPres (BMEIndex device, float new_corr);
  */
 
 extern bool newVersionIsAvailable (char *nv, uint16_t nvl);
+extern bool bgVersionCheck (const char *fn_path, const char *url, int min_size, int to_ms);
 extern bool askOTAupdate(char *new_ver, bool show_pending, bool def_yes);
 extern void doOTAupdate(const char *ver);
 
@@ -1333,6 +1344,31 @@ extern void doNCDXFBoxTouch (TouchType tt, const SCoord &s);
 
 extern FILE *openCachedFile (const char *fn, const char *url, int max_age, int min_size, int to_ms = 0);
 extern bool cleanCache (const char *contains, int max_age);
+typedef bool (*BGDownload) (const char *fn_path, const char *url, int min_size, int to_ms);
+extern bool bgWant (const char *fn_path, const char *url, BGDownload dl, int max_age, int min_size, int to_ms,
+    bool force);
+extern bool onBGThread (void);
+extern bool bgDownloadCacheFile (const char *fn_path, const char *url, int min_size, int to_ms);
+
+// one download at a time on its own thread, see bgJobRun()
+typedef enum {
+    BGJ_IDLE,                                   // never run, or result already reported
+    BGJ_BUSY,                                   // running
+    BGJ_OK,                                     // worked
+    BGJ_FAILED,                                 // didn't
+} BGJobState;
+typedef struct {
+    std::atomic<BGJobState> state;              // set by job thread when finished
+    std::string key;                            // what it is making
+    bool waiting;                               // whether the main thread still wants the result
+} BGJob;
+typedef std::vector<std::string> BGJobArgs;
+typedef bool (*BGJobFn) (const BGJobArgs &args);
+extern BGJobState bgJobRun (BGJob &job, const std::string &key, BGJobFn fn, const BGJobArgs &args);
+extern void bgFetchNow (const char *fn_path, const char *url, BGDownload dl, int max_age);
+extern char *bgReadChanged (const char *fn_path, time_t since, time_t *mtime, size_t max_len);
+extern bool bgWriteFile (const char *fn_path, const char *text);
+extern bool getFileLine (FILE *fp, char line[], int line_len, uint16_t *ll);
 
 
 
@@ -1771,6 +1807,7 @@ extern void drawDXInfo (void);
 extern void scheduleMapRedraw (void);
 extern bool mapSweepActive (void);
 extern void redrawMapBox (const SBox &box);
+extern void drawMapBadges (void);
 extern void mm_redraw(void);
 extern bool mm_up (void);
 extern void ll2s (const LatLong &ll, SCoord &s, uint8_t edge);
@@ -1794,6 +1831,7 @@ extern bool segmentSpanOk (const SCoord &s0, const SCoord &s1, uint16_t border);
 extern bool segmentSpanOkRaw (const SCoord &s0, const SCoord &s1, uint16_t border);
 extern bool desiredBearing (const LatLong &ll, float &bear);
 extern void checkBGMap(void);
+extern void checkNewCoreMap(void);
 extern void normalizePanZoom (PanZoom &pz);
 extern bool panZoomToLocation (const LatLong &ll, uint8_t zoom);
 extern void restorePanZoom (const PanZoom &pz);
@@ -1842,6 +1880,7 @@ extern int getSatFreqs (int norad, SatFreq **fpp);      // caller must free *fpp
 
 extern void updateSatPath(void);
 extern void updateSatFootprintFast(void);
+extern void updateSatAnts(void);
 extern void drawSatPathAndFoot(void);
 extern void updateSatPass(void);
 extern bool querySatSelection(void);
@@ -2026,7 +2065,6 @@ extern float nearestKD3Dist2Miles(float d);
 
 extern const char antennas_html[];
 extern const char adif_html[];
-extern const char dashboard_html[];
 
 
 
@@ -2056,6 +2094,7 @@ extern bool liveweb_fs_ready;
 extern int n_roweb, n_rwweb;
 extern void openLiveWebURL (const char *url);
 extern void openLiveWebURLEmbedded (const char *url);
+extern bool takeLiveWebURL (char *buf, size_t buf_len);
 extern void requestLiveWebPaste (void);
 extern bool isLiveWebTouch (void);
 extern void setLiveWebKbNav (bool on);
@@ -2156,7 +2195,10 @@ extern CoreMapInfo cm_info[CM_N];               // info about each core map
 extern SBox mapscale_b;                         // map scale box
 
 extern void initCoreMaps(void);
-extern bool installFreshMaps(void);
+extern BGJobState installFreshMaps(void);
+extern bool mapPending(void);
+extern bool mapJobDone(void);
+extern bool downloadFileMaps (const BGJobArgs &args);
 extern float propBand2MHz (PropMapBand band);
 extern int propBand2Band (PropMapBand band);
 extern bool getMapDayPixel (uint16_t row, uint16_t col, uint16_t *dayp);
@@ -2319,10 +2361,16 @@ typedef struct {
                                  // column is only as wide as its own widest label, so a short column
                                  // (eg a lone checkbox) doesn't cost a full-width one. Ignored if
                                  // n_cols > 8. Set it after initialization.
+    bool (*ok_check)(const void *menu); // optional, NULL (default) means none. else called with this
+                                 // MenuInfo after every change; Ok is disabled while it returns false.
+                                 // Set it after initialization.
 } MenuInfo;
 
 extern bool runMenu (MenuInfo &menu);
 extern void menuDrawItem (const MenuItem &mi, const SBox &pb, bool draw_label, bool kb_focus);
+extern int menuBigEnter (void);
+extern void menuBigLeave (void);
+extern void menuUseFont (void);
 extern void menuMsg (const SBox &box, uint16_t color, const char *msg);
 extern void menuRedrawOk (SBox &ok_b, MenuOkState oks);
 
@@ -2770,7 +2818,7 @@ typedef enum {
 // current stats for each band
 typedef struct {
     int count;                          // spots count
-    float maxkm;                        // distance of farthest spot from DE, km
+    float maxkm;                        // distance of farthest spot from DE, or path length if watching, km
     LatLong maxll;                      // location of farthest spot
     char maxcall[MAX_SPOTCALL_LEN];     // call of farthest station
 } PSKBandStats;
@@ -2781,16 +2829,21 @@ extern uint16_t psk_maxage_mins;        // max age, minutes
 extern uint8_t psk_showdist;            // show distances, else counts
 extern uint8_t psk_showpath;            // whether to draw paths
 extern uint8_t psk_showonmap;           // whether to draw spots on the map at all
+extern char psk_call[NV_CALLSIGN_LEN];  // call to watch when PSKMB_CALL, "" means DE's own call
 
 extern bool updatePSKReporter (const SBox &box, bool force);
 #if defined(_PSK_TEST)
 extern void pskTestControl (bool have_fail, int fail, bool poll_now, bool reset_stats, char *buf, size_t buf_len);
 #endif
 extern bool checkPSKTouch (const SCoord &s, const SBox &box);
+extern void checkPSKReporter (void);
 extern void initPSKState(void);
 extern void savePSKState(void);
 extern void drawFarthestPSKSpots(void);
 extern bool maxPSKageOk (int m);
+extern const char *getPSKCall (void);
+extern bool getPSKWatching (void);
+extern bool setPSKCall (char *call, char *ynot, size_t ynot_len);
 extern uint16_t getBandColor (float kHz);
 extern bool getBandPathDashed (float kHz);
 extern int getRawBandPathWidth (float kHz);
@@ -3308,6 +3361,10 @@ extern bool showNewDXDEWx(void);
 extern int getPaneRotationPeriod (void);
 extern bool showPIP(void);
 extern bool showPlanets(void);
+extern bool bigDialogs(void);
+extern bool mapBadges(void);
+extern bool animateSatPaths(void);
+extern bool liveSpotsOtherCall(void);
 extern bool wefaxEnabled(void);
 extern bool autoMap(void);
 extern int getMapRotationPeriod(void);
@@ -3801,6 +3858,7 @@ extern TouchType checkKBWarp (SCoord &s);
 extern TouchType wifi_tt;
 extern SCoord wifi_tt_s;
 extern bool wifi_tt_live;
+extern pthread_mutex_t wifi_tt_lock;
 extern bool wifi_kb_live;
 extern bool cur_touch_live;
 
@@ -3866,7 +3924,7 @@ extern bool parseWebCommand (WebArgs &wa, char line[], size_t line_len);
 extern void initWebServer(void);
 extern void checkWebServer(bool ro);
 extern TouchType readCalTouchWS (SCoord &s);
-#if defined(_IS_ANDROID) || defined(__ANDROID__)
+#if defined(_IS_ANDROID)
 extern char platform[32];
 #else
 extern const char platform[];
@@ -3929,6 +3987,9 @@ extern void sendUserAgent (WiFiClient &client);
 extern void httpHCGET (WiFiClient &client, const char *server, const char *hc_page);
 extern void httpHCGET (WiFiClient &client, const char *server, const char *hc_page, time_t if_modified_since);
 extern bool downloadZFile (WiFiClient &client, const char *filename, long len);
+extern bool staleMapRefreshed (void);
+extern bool nextRotMapReady (void);
+extern void prefetchNextRotMap (void);
 extern bool connecthttpsHCGET (WiFiClient &client, const char *server, const char *hc_page);
 extern bool httpSkipHeader (WiFiClient &client);
 extern bool httpSkipHeader (WiFiClient &client, int *http_status);
@@ -4046,6 +4107,21 @@ typedef enum {
 extern bool findZoneNumber (ZoneID id, const SCoord &s, int *zone_n);
 extern void updateZoneSCoords(ZoneID id);
 extern void drawZone (ZoneID id, uint16_t color, int n_only);
+
+
+
+
+/*********************************************************************************************
+ *
+ * natzones.cpp
+ *
+ */
+
+extern void drawNATZFill (const SBox *clip);
+extern void drawNATZones (void);
+extern void drawNATZHighlight (int zone);
+extern bool findNATZone (const LatLong &ll, int *zone);
+extern void getNATZTime (int zone, char *abbr, size_t abbr_len, char *tm, size_t tm_len);
 
 
 

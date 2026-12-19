@@ -11,6 +11,7 @@ SBox auxtime_b = { 0, 113, 204, 32};
 SBox stopwatch_b = {149, 93, 38, 22};
 SBox lkscrn_b = {217, 118, 11, 16};     // best if odd width
 static SBox demo_b = {204, 121, 11, 13};// N.B. must match runner.pl
+static SBox lkscrn_big_b = {204, 115, 29, 31};  // larger touch target around lkscrn_b if Big dialogs
 
 // DE and DX map boxes
 SBox dx_info_b;                         // dx info location
@@ -68,6 +69,7 @@ const char *grid_styles[MAPGRID_N] = {
     "Azimuthal",
     "CQ Zones",
     "ITU Zones",
+    "NA Time Zones",
 };
 
 // map projections
@@ -108,6 +110,7 @@ static RotMsg_t rot_msg = ROTM_RSSI;
 TouchType wifi_tt;
 SCoord wifi_tt_s;
 bool wifi_tt_live;                     // whether the pending wifi_tt came from a Live Web client,
+pthread_mutex_t wifi_tt_lock = PTHREAD_MUTEX_INITIALIZER;
                                         // set alongside wifi_tt/wifi_tt_s by setLiveTouch() and
                                         // consumed atomically with them below in checkTouch() --
                                         // see isLiveWebTouch() in liveweb.cpp for why this can't
@@ -197,6 +200,18 @@ static void showDefines(void)
         _PR_MAC(_IS_ANDROID);
     #endif
 
+    #if defined(_IS_VEGA)
+        _PR_MAC(_IS_VEGA);
+    #endif
+
+    #if defined(_IS_WASM)
+        _PR_MAC(_IS_WASM);
+    #endif
+
+    #if defined(_IS_IOS)
+        _PR_MAC(_IS_IOS);
+    #endif
+
     #if defined(_IS_LINUX)
         _PR_MAC(_IS_LINUX);
     #endif
@@ -263,6 +278,14 @@ static void showDefines(void)
 
     #if defined(NO_HAMCLOCK_CONTROLS)
         _PR_MAC(NO_HAMCLOCK_CONTROLS);
+    #endif
+
+    #if defined(NO_NTP)
+        _PR_MAC(NO_NTP);
+    #endif
+
+    #if defined(OPEN_URL_VIA_LIVEWEB)
+        _PR_MAC(OPEN_URL_VIA_LIVEWEB);
     #endif
 
     #if defined(_SUPPORT_KX3)
@@ -482,7 +505,7 @@ void setup()
     view_btn_b.x = map_b.x;
     view_btn_b.y = map_b.y;                     // gets adjusted if showing grid label
     view_btn_b.w = 60;
-    view_btn_b.h = 14;
+    view_btn_b.h = bigDialogs() ? 30 : 14;      // taller for touch with Big dialogs; badges below follow
 
     // position Borders on-map badge just to the right of the View button, with a small gap.
     // width is sized to fit "Borders Off", the longer of its two labels, plus padding.
@@ -793,13 +816,16 @@ void loop()
 
         // refresh just the satellite footprint(s) at a much tighter cadence than the full map
         // sweep, without the cost of a full sweep (see updateSatFootprintFast())
-        #define SAT_FOOT_FAST_MS 5000U
+        #define SAT_FOOT_FAST_MS 1000U
         static uint32_t sat_foot_ms;
         uint32_t now_ms = millis();
         if (now_ms - sat_foot_ms >= SAT_FOOT_FAST_MS) {
             sat_foot_ms = now_ms;
             updateSatFootprintFast();
         }
+
+        // march the dashes along the satellite path(s)
+        updateSatAnts();
 
         // other goodies
         updateCallsignStatus(false);
@@ -949,6 +975,7 @@ static void checkTouch()
     SCoord s;
 
     // check for remote and local touch
+    pthread_mutex_lock (&wifi_tt_lock);
     if (wifi_tt != TT_NONE) {
         // save and reset remote touch, along with whether it came from a Live Web client --
         // captured here in lockstep with wifi_tt/wifi_tt_s themselves rather than queried later
@@ -961,7 +988,9 @@ static void checkTouch()
         wifi_tt = TT_NONE;
         cur_touch_live = wifi_tt_live;
         wifi_tt_live = false;
+        pthread_mutex_unlock (&wifi_tt_lock);
     } else {
+        pthread_mutex_unlock (&wifi_tt_lock);
         // check tap
         tt = readCalTouch (s);
         if (tt == TT_NONE)
@@ -977,7 +1006,7 @@ static void checkTouch()
     }
 
     // check lock
-    if (inBox (s, lkscrn_b) || inBox (s, demo_b))
+    if (inBox (s, lkscrn_b) || inBox (s, demo_b) || (bigDialogs() && inBox (s, lkscrn_big_b)))
         runShutdownMenu();
     if (screenIsLocked())
         return;
@@ -1009,6 +1038,8 @@ static void checkTouch()
         NVWriteUInt8 (NV_FIRES_ON, fires_on);
         if (fires_on)
             updateFires();          // fetch right away instead of waiting for the next poll
+        else
+            scheduleMapRedraw();    // nothing else erases the glyphs already drawn
         drawFiresButton();
         drawFiresOnMap();
         tft.drawPR();
@@ -1111,8 +1142,10 @@ static void checkTouch()
     } else if (!SHOWING_PANE_0() && dx_info_for_sat && inBox (s, dx_info_b)) {
         drawDXSatMenu(s);
 
-#if !defined(NO_UPGRADE)
     } else if (inBox (s, version_b)) {
+#if defined(NO_UPGRADE)
+        askOTAupdate (NULL, false, false);
+#else
         new_avail = newVersionIsAvailable(new_version, sizeof(new_version));
         if (new_avail) {
             if (askOTAupdate (new_version, true, false) && askPasswd ("upgrade", false))
@@ -1121,8 +1154,8 @@ static void checkTouch()
             if (askOTAupdate (new_version, false, false) && askPasswd ("upgrade", false))
                 doOTAupdate(new_version);
         }
-        initScreen();
 #endif // NO_UPGRADE
+        initScreen();
 
     } else if (inBox (s, wifi_b)) {
         // depends on what is currently displayed
@@ -1416,14 +1449,28 @@ static void drawVersion (bool draw)
 
 #if !defined(NO_UPGRADE)
 
-    // occasionally check for new version, much more often if beta
+    // occasionally check for new version, much more often if beta.
+    // the background thread asks the server so the main thread never waits on the network.
     const uint32_t checkv_dt = weAreBeta() ? 5*60*1000UL : 6*3600*1000UL;   // millis
     static uint32_t checkv_t;
-    if (!new_avail && timesUp (&checkv_t, checkv_dt)) {
-        new_avail = newVersionIsAvailable (new_version, sizeof(new_version));
-        if (new_avail) {
-            Serial.printf ("found new version %s available\n", new_version);
-            draw = true;
+    static time_t checkv_asked;                 // when we first asked, time(NULL)
+    static time_t checkv_mtime;                 // mtime of the answer we last read
+    if (!new_avail) {
+        std::string fn_path = our_dir + "version-check.txt";
+        if (timesUp (&checkv_t, checkv_dt)) {
+            bgFetchNow (fn_path.c_str(), "/version.pl", bgVersionCheck, checkv_dt/1000);
+            if (!checkv_asked)
+                checkv_asked = time(NULL);      // ignore any answer left from an earlier run
+        }
+        char *ver = bgReadChanged (fn_path.c_str(), checkv_asked, &checkv_mtime, sizeof(new_version)-1);
+        if (ver) {
+            if (ver[0]) {
+                strcpy (new_version, ver);
+                new_avail = true;
+                Serial.printf ("found new version %s available\n", new_version);
+                draw = true;
+            }
+            free (ver);
         }
     }
 
@@ -1495,6 +1542,28 @@ static void drawVersion (bool draw)
     }
 }
 
+/* resolve host to an IPv4 address and write it to fn_path, or "?" if it won't resolve.
+ * N.B. runs on the background thread so it must not draw.
+ */
+static bool bgResolveBackend (const char *fn_path, const char *host, int min_size, int to_ms)
+{
+    (void) min_size;
+    (void) to_ms;
+
+    struct addrinfo hints, *res;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET; // Force IPv4 for a simple string
+    hints.ai_socktype = SOCK_STREAM;
+
+    char be_addr[INET_ADDRSTRLEN] = "?";
+    if (getaddrinfo(host, NULL, &hints, &res) == 0) {
+        struct sockaddr_in *ipv4 = (struct sockaddr_in *)res->ai_addr;
+        inet_ntop(AF_INET, &(ipv4->sin_addr), be_addr, sizeof(be_addr));
+        freeaddrinfo(res);
+    }
+    return (bgWriteFile (fn_path, be_addr));
+}
+
 /* draw one of several possible rotating message beneath the call sign.
  */
 static void drawRotatingMessage(bool force)
@@ -1548,6 +1617,9 @@ static void drawRotatingMessage(bool force)
             break;
 
         case ROTM_LIP: {
+
+            if (hamclock_ip_str_hook && hamclock_ip_str_hook (false, str, sizeof(str)))
+                break;
 
             IPAddress ip = WiFi.localIP();
             bool net_ok = ip[0] != '\0';
@@ -1614,23 +1686,29 @@ static void drawRotatingMessage(bool force)
             break;
 
         case ROTM_BEIP: {
+            if (hamclock_ip_str_hook && hamclock_ip_str_hook (true, str, sizeof(str)))
+                break;
+            // resolving can wait on DNS, so the background thread does it about once an hour
+            static time_t ip_asked, ip_mtime;
+            static char be_addr[INET_ADDRSTRLEN];
             if (backend_host[0]) {
-                struct addrinfo hints, *res;
-                memset(&hints, 0, sizeof(hints));
-                hints.ai_family = AF_INET; // Force IPv4 for a simple string
-                hints.ai_socktype = SOCK_STREAM;
-
-                // Attempt to resolve the hostname
-                if (getaddrinfo(backend_host, NULL, &hints, &res) == 0) {
-                    struct sockaddr_in *ipv4 = (struct sockaddr_in *)res->ai_addr;
-                    char be_addr[INET_ADDRSTRLEN];
-                    inet_ntop(AF_INET, &(ipv4->sin_addr), be_addr, sizeof(be_addr));
-                    snprintf (str, sizeof(str), "BE-IP %s", be_addr);
-                    freeaddrinfo(res);
-                } else {
+                std::string fn_path = our_dir + "backend-ip.txt";
+                if (!ip_asked || time(NULL) - ip_asked >= 3600) {
+                    bgFetchNow (fn_path.c_str(), backend_host, bgResolveBackend, 3600);
+                    ip_asked = time(NULL);
+                }
+                char *got = bgReadChanged (fn_path.c_str(), ip_asked, &ip_mtime, sizeof(be_addr)-1);
+                if (got) {
+                    strcpy (be_addr, got);
+                    free (got);
+                }
+                if (!be_addr[0])
+                    strcpy (str, "BE-IP ...");
+                else if (strcmp (be_addr, "?") == 0) {
                     strcpy(str, "Res Err");
                     tft.setTextColor(RA8875_RED);
-                }
+                } else
+                    snprintf (str, sizeof(str), "BE-IP %s", be_addr);
             } else {
                 strcpy(str, "No host");
                 tft.setTextColor(RA8875_RED);
@@ -1797,7 +1875,7 @@ static bool overMaidKey (const SCoord &s)
 
 /* return whether s is over the map globe, depending on the current projection.
  */
-static bool overGlobe (const SCoord &s)
+bool overGlobe (const SCoord &s)
 {
     switch ((MapProjection)map_proj) {
 
@@ -1940,16 +2018,13 @@ void tftMsg (bool verbose, uint32_t dwell_ms, const char *fmt, ...)
     StackMalloc msg_buf(300);
     char *buf = (char *) msg_buf.getMem();
 
-#if defined(_IS_VEGA)
-    // the Vega app restarts hamclock_main in the same process: start each run at the top
-    extern unsigned vega_engine_run;
+    // reset boot-message position if hamclock_main() is re-entered in the same process
     static unsigned msg_run;
-    if (msg_run != vega_engine_run) {
-        msg_run = vega_engine_run;
+    if (msg_run != hamclock_run_count) {
+        msg_run = hamclock_run_count;
         row = col = 0;
         prev_hold = false;
     }
-#endif
 
     // NULL fmt signals return to normal row advancing
     if (!fmt) {
@@ -2414,8 +2489,8 @@ void wdDelay(int ms)
         checkWebServer(true);
         if (dt < 0)                     // clock ran backwards: never pass a negative to delay(), it is unsigned
             dt = 0;
-        if (dt < WD_DELAY_DT)
-            delay (dt);
+        if (ms - dt < WD_DELAY_DT)
+            delay (ms - dt);            // the time left, not the time passed
         else
             delay (WD_DELAY_DT);
     }
@@ -2508,6 +2583,7 @@ bool postDiags (void)
 }
 
 
+#if !defined(NO_SYSTEM_CONTROLS)
 /* fork then run execv(3) command without a shell to retain our rootiness.
  * return exit status from waitpid().
  * N.B. caller must end list with a NULL
@@ -2544,6 +2620,7 @@ static int runExecv (const char *path, ...)
         waitpid (pid, &status, 0);
         return (status);
 }
+#endif // !NO_SYSTEM_CONTROLS
 
 
 /* ask Are You Sure for the given question.
@@ -2570,6 +2647,7 @@ static bool RUSure (SBox &box, const char *q)
     return (runMenu (menu));
 }
 
+#if !defined(NO_HAMCLOCK_CONTROLS)
 /* recursively remove the contents of a directory.
  * if is_root is true, .mac_address is preserved.
  */
@@ -2670,6 +2748,7 @@ static void doFactoryReset(void)
 
     doReboot (false, false);
 }
+#endif // !NO_HAMCLOCK_CONTROLS
 
 /* offer power down, restart etc 
  */
@@ -2842,13 +2921,8 @@ static void runShutdownMenu(void)
 void doReboot(bool minus_K, bool minus_0)
 {
     defaultState();
-#if defined(_IS_ANDROID)
-    android_request_restart(minus_K);
-    for(;;);
-#else
     ESP.restart (minus_K, minus_0);
-    for(;;);
-#endif
+    for(;;) wdDelay(1000);      // avoid empty-loop UB at -O2 and busy-spin
 }
 
 /* do exit, as best we can
@@ -2861,12 +2935,11 @@ void doExit()
         // X11 calls doExit on window close, so drawing would be recursive back to that thread
         eraseScreen();
     #endif
-#if defined(_IS_ANDROID)
-    android_request_exit();
-    for(;;);
-#else
+    if (hamclock_exit_hook) {
+        hamclock_exit_hook();
+        for(;;) wdDelay(1000);  // avoid empty-loop UB at -O2 and busy-spin
+    }
     _exit(0);
-#endif
 }
 
 /* call to display one final message, never returns

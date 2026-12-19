@@ -314,14 +314,18 @@ void Adafruit_RA8875::fbThread()
     SetProcessDPIAware();
 
     HINSTANCE inst = GetModuleHandle(NULL);
-    WNDCLASS wc;
+    WNDCLASSEX wc;
     memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = hamclock_wndproc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hIcon = LoadIcon(inst, MAKEINTRESOURCE(1));
+    wc.hIconSm = (HICON)LoadImage(inst, MAKEINTRESOURCE(1), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
     wc.lpszClassName = "HamClockWindow";
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
-    RegisterClass(&wc);
+    RegisterClassEx(&wc);
 
     RECT want = {0, 0, FB_XRES, FB_YRES};
     DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;

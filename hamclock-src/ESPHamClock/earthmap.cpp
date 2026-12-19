@@ -72,6 +72,7 @@ void finishMapSweepNow (void)
  */
 void scheduleMapRedraw (void)
 {
+    tft.restoreSaved();                         // the sweep repaints under any saved sat foot
     moremap_s.x = 0;
     moremap_s.y = map_b.y;
     moremap_active = true;
@@ -86,6 +87,18 @@ void scheduleMapRedraw (void)
 bool mapSweepActive (void)
 {
     return (moremap_active);
+}
+
+/* draw the buttons and badges that sit on the map, eg, after something was drawn under them.
+ */
+void drawMapBadges (void)
+{
+    drawMapMenuButton();
+    drawBordersButton();
+    drawFiresButton();
+    drawWefaxButton();
+    drawWindButton();
+    drawADSBBadge();
 }
 
 /* redraw just the given screen box: restore the underlying map pixels then redraw everything
@@ -103,6 +116,7 @@ bool mapSweepActive (void)
  */
 void redrawMapBox (const SBox &box)
 {
+    tft.restoreSaved();                         // sat foot outside box is redrawn below too
     for (uint16_t y = box.y; y < box.y + box.h; y++)
         for (uint16_t x = box.x; x < box.x + box.w; x++)
             drawMapCoord (x, y);
@@ -111,6 +125,8 @@ void redrawMapBox (const SBox &box)
     beaconsMapRepainted (&box);
 
     if (core_map != CM_USER) {
+        if (mapgrid_choice == MAPGRID_NATZ)
+            drawNATZFill (&box);                // only the pixels just restored
         drawMapGrid();
         drawSatPathAndFoot();
         if (waiting4DXPath())
@@ -123,12 +139,7 @@ void redrawMapBox (const SBox &box)
 
     // the box repaint above overwrote any part of the on-map badges inside it (View/Borders/Fires/
     // WEFAX/Wind/ADS-B) -- restore them exactly as a full sweep does when it finishes, in the same order.
-    drawMapMenuButton();
-    drawBordersButton();
-    drawFiresButton();
-    drawWefaxButton();
-    drawWindButton();
-    drawADSBBadge();
+    drawMapBadges();
 
     tft.drawPR();
 }
@@ -863,6 +874,10 @@ static void drawMapGrid()
         drawZone (ZONE_ITU, EARTH_GRIDC, -1);
         break;
 
+    case MAPGRID_NATZ:
+        drawNATZones();         // borders and clocks; the tint is drawn separately, see drawNATZFill()
+        break;
+
     default:
         fatalError ("drawMapGrid() bad mapgrid_choice: %d", mapgrid_choice);
         break;
@@ -968,7 +983,7 @@ static void drawMapMenuButton()
     const char *str = getCoreMapStyle (core_map, style_mem);
     selectFontStyle (LIGHT_FONT, FAST_FONT);
     uint16_t str_w = getTextWidth(str);
-    tft.setCursor (view_btn_b.x+(view_btn_b.w-str_w)/2, view_btn_b.y+2);
+    tft.setCursor (view_btn_b.x+(view_btn_b.w-str_w)/2, MAPBTN_TEXT_Y(view_btn_b));
     tft.setTextColor (RA8875_WHITE);
     tft.print (str);
 }
@@ -1001,7 +1016,7 @@ static void drawBordersButton()
 
     selectFontStyle (LIGHT_FONT, FAST_FONT);
     uint16_t lbl_w = getTextWidth(label);
-    tft.setCursor (borders_btn_b.x+(borders_btn_b.w-lbl_w)/2, borders_btn_b.y+2);
+    tft.setCursor (borders_btn_b.x+(borders_btn_b.w-lbl_w)/2, MAPBTN_TEXT_Y(borders_btn_b));
     tft.setTextColor (text_clr);
     tft.print (label);
 }
@@ -1015,7 +1030,7 @@ static void drawMapMenu()
             MI_STY_CTY, MI_STY_PHY, MI_STY_TER, MI_STY_DRA, MI_STY_MUF, MI_STY_MRT, MI_STY_AUR, MI_STY_WXX,
             MI_STY_CLO, MI_STY_TRP, MI_STY_USR, MI_STY_TOA, MI_STY_REL, 
         MI_GRD_TTL,
-            MI_GRD_NON, MI_GRD_TRO, MI_GRD_LLG, MI_GRD_MAI, MI_GRD_MA4, MI_GRD_AZM, MI_GRD_CQZ, MI_GRD_ITU,
+            MI_GRD_NON, MI_GRD_TRO, MI_GRD_LLG, MI_GRD_MAI, MI_GRD_MA4, MI_GRD_AZM, MI_GRD_CQZ, MI_GRD_ITU, MI_GRD_NTZ,
         MI_PRJ_TTL,
             MI_PRJ_MER, MI_PRJ_AZM, MI_PRJ_AZ1, MI_PRJ_MOL,
         MI_RSS_YES,
@@ -1050,6 +1065,7 @@ static void drawMapMenu()
             {MENU_1OFN, false, 2, SEC_INDENT, grid_styles[MAPGRID_AZIM], 0},
             {MENU_1OFN, false, 2, SEC_INDENT, grid_styles[MAPGRID_CQZONES], 0},
             {MENU_1OFN, false, 2, SEC_INDENT, grid_styles[MAPGRID_ITUZONES], 0},
+            {MENU_1OFN, false, 2, SEC_INDENT, grid_styles[MAPGRID_NATZ], 0},
         {MENU_LABEL, false, 0, PRI_INDENT, "Projection:", 0},
             {MENU_1OFN, false, 3, SEC_INDENT, map_projnames[MAPP_MERCATOR], 0},
             {MENU_1OFN, false, 3, SEC_INDENT, map_projnames[MAPP_AZIMUTHAL], 0},
@@ -1092,6 +1108,7 @@ static void drawMapMenu()
     mitems[MI_GRD_AZM].set = mapgrid_choice == MAPGRID_AZIM;
     mitems[MI_GRD_CQZ].set = mapgrid_choice == MAPGRID_CQZONES;
     mitems[MI_GRD_ITU].set = mapgrid_choice == MAPGRID_ITUZONES;
+    mitems[MI_GRD_NTZ].set = mapgrid_choice == MAPGRID_NATZ;
 
     mitems[MI_PRJ_MER].set = map_proj == MAPP_MERCATOR;
     mitems[MI_PRJ_AZM].set = map_proj == MAPP_AZIMUTHAL;
@@ -1182,6 +1199,9 @@ static void drawMapMenu()
             NVWriteUInt8 (NV_GRIDSTYLE, mapgrid_choice);
         } else if (mitems[MI_GRD_ITU].set && map_proj != MAPGRID_ITUZONES) {
             mapgrid_choice = MAPGRID_ITUZONES;
+            NVWriteUInt8 (NV_GRIDSTYLE, mapgrid_choice);
+        } else if (mitems[MI_GRD_NTZ].set && mapgrid_choice != MAPGRID_NATZ) {
+            mapgrid_choice = MAPGRID_NATZ;
             NVWriteUInt8 (NV_GRIDSTYLE, mapgrid_choice);
         }
 
@@ -1281,12 +1301,7 @@ void initEarthMap()
     updateClocks(true);
 
     // draw map view button
-    drawMapMenuButton();
-    drawBordersButton();
-    drawFiresButton();
-    drawWefaxButton();
-    drawWindButton();
-    drawADSBBadge();
+    drawMapBadges();
 
     // update astro info
     updateCircumstances();
@@ -1346,6 +1361,10 @@ void drawMoreEarth()
         }
     }
 
+    // install a newly chosen map before drawing any more of the old one
+    checkNewCoreMap();
+    checkBordersJobs();
+
     if (!moremap_active) {
         uint32_t now_ms = millis();
         bool mm_due = mm_p && now_ms - mm_ms >= 33U;
@@ -1377,12 +1396,17 @@ void drawMoreEarth()
     uint32_t sweep_generation = moremap_generation;
     uint16_t last_x = map_b.x + EARTH_W - 1;
 
-    // draw next row
-    for (moremap_s.x = map_b.x; moremap_s.x <= last_x; moremap_s.x++)
-        drawMapCoord (moremap_s);               // does not draw grid
+    // draw rows for up to SWEEP_BUDGET_MS so a sweep needs far fewer passes through loop(),
+    // which matters where each pass is slow, while still returning often for touch and clocks
+    #define SWEEP_BUDGET_MS 15U
+    uint32_t rows_t0 = millis();
+    do {
+        for (moremap_s.x = map_b.x; moremap_s.x <= last_x; moremap_s.x++)
+            drawMapCoord (moremap_s);           // does not draw grid
+    } while (++moremap_s.y < map_b.y + EARTH_H && millis() - rows_t0 < SWEEP_BUDGET_MS);
 
-    // advance row, wrap and reset and finish up at the end
-    if ((moremap_s.y += 1) >= map_b.y + EARTH_H) {
+    // finish up at the end
+    if (moremap_s.y >= map_b.y + EARTH_H) {
 
         // the whole map was just repainted from the base map, so no beacon symbol is on screen now
         beaconsMapRepainted (NULL);
@@ -1395,6 +1419,8 @@ void drawMoreEarth()
             // until a few lines later. Without this, drawAllSymbols()'s own (correctly early)
             // drawCountryBorders() call would run *after* these and paint the border lines
             // right over the satellite ground track/footprint, DX path and PSK paths.
+            if (mapgrid_choice == MAPGRID_NATZ)
+                drawNATZFill (NULL);            // tint goes under everything else, once per sweep
             drawCountryBorders();
             drawMapGrid();
             drawGrayline();
@@ -1408,12 +1434,7 @@ void drawMoreEarth()
 
         // the sweep just painted over the whole map, including these -- restore them every time,
         // not just after a full initEarthMap(), or they silently vanish after the next redraw
-        drawMapMenuButton();
-        drawBordersButton();
-        drawFiresButton();
-        drawWefaxButton();
-        drawWindButton();
-        drawADSBBadge();
+        drawMapBadges();
 
         // draw now
         tft.drawPR();

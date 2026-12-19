@@ -40,6 +40,24 @@
 
 #include "Adafruit_RA8875.h"
 
+#if defined(_IS_WASM)
+#include <atomic>
+extern std::atomic<uint32_t> wasm_frames;       // seqlock counter of staged frames (even = stable)
+static inline uint32_t wasmFrameBegin()
+{
+    uint32_t seq = wasm_frames.load(std::memory_order_relaxed);
+    wasm_frames.store(seq + 1, std::memory_order_release); // odd: write in progress
+    return seq;
+}
+static inline void wasmFrameEnd(uint32_t seq)
+{
+    wasm_frames.store(seq + 2, std::memory_order_release); // even: stable frame
+}
+#else
+static inline uint32_t wasmFrameBegin() { return 0; }
+static inline void wasmFrameEnd(uint32_t) {}
+#endif
+
 
 #ifdef _USE_FB0
 
@@ -49,6 +67,7 @@
 
 #include <stdarg.h>
 #include <sys/wait.h>
+
 
 /* fork/exec /bin/sh to run command
  */
@@ -182,6 +201,57 @@ static int myXIOErrorHandler (Display *dpy)
 }
 #endif // _USE_X11
 
+void Adafruit_RA8875::initCanvasAndStage(void)
+{
+	fb_canvas = (fbpix_t *) malloc (fb_nbytes);
+	if (!fb_canvas) {
+	    ::printf ("Can not malloc(%d) for canvas\n", fb_nbytes);
+	    exit(1);
+	}
+	memset (fb_canvas, 0, fb_nbytes);       // black
+
+	fb_stage = (fbpix_t *) malloc (fb_nbytes);
+	if (!fb_stage) {
+	    ::printf ("Can not malloc(%d) for stage\n", fb_nbytes);
+	    exit(1);
+	}
+	memset (fb_stage, 1, fb_nbytes);        // unlikely color
+}
+
+void Adafruit_RA8875::initInputLocks(void)
+{
+	if (pthread_mutex_init (&mouse_lock, NULL)) {
+	    ::printf ("mouse_lock: %s\n", strerror(errno));
+	    exit(1);
+	}
+	mouse_downs = mouse_ups = 0;
+	if (pthread_mutex_init (&kb_lock, NULL)) {
+	    ::printf ("kb_lock: %s\n", strerror(errno));
+	    exit(1);
+	}
+	kb_qhead = kb_qtail = 0;
+}
+
+void Adafruit_RA8875::initFBLockAndThread(void)
+{
+	pthread_mutexattr_t fb_attr;
+	pthread_mutexattr_init (&fb_attr);
+	pthread_mutexattr_settype (&fb_attr, PTHREAD_MUTEX_RECURSIVE);
+	if (pthread_mutex_init (&fb_lock, &fb_attr)) {
+	    ::printf ("fb_lock: %s\n", strerror(errno));
+	    exit(1);
+	}
+
+	current_font = &Courier_Prime_Sans6pt7b;
+
+	pthread_t tid;
+	int e = pthread_create (&tid, NULL, fbThreadHelper, this);
+	if (e) {
+	    ::printf ("fbThreadhelper: %s\n", strerror(e));
+	    exit(1);
+	}
+}
+
 bool Adafruit_RA8875::begin (int not_used)
 {
         (void)not_used;
@@ -217,53 +287,9 @@ bool Adafruit_RA8875::begin (int not_used)
         FB_Y0 = 0;
         fb_nbytes = FB_XRES * FB_YRES * BYTESPFBPIX;
 
-        // get memory for canvas where the drawing methods update their pixels
-        fb_canvas = (fbpix_t *) malloc (fb_nbytes);
-        if (!fb_canvas) {
-            ::printf ("Can not malloc(%d) for canvas\n", fb_nbytes);
-            exit(1);
-        }
-        memset (fb_canvas, 0, fb_nbytes);       // black
-
-        // get memory for the staging area used to find dirty pixels
-        fb_stage = (fbpix_t *) malloc (fb_nbytes);
-        if (!fb_stage) {
-            ::printf ("Can not malloc(%d) for stage\n", fb_nbytes);
-            exit(1);
-        }
-        memset (fb_stage, 1, fb_nbytes);        // unlikely color
-
-        // prep for mouse and keyboard info
-        if (pthread_mutex_init (&mouse_lock, NULL)) {
-            ::printf ("mouse_lock: %s\n", strerror(errno));
-            exit(1);
-        }
-        mouse_downs = mouse_ups = 0;
-        if (pthread_mutex_init (&kb_lock, NULL)) {
-            ::printf ("kb_lock: %s\n", strerror(errno));
-            exit(1);
-        }
-        kb_qhead = kb_qtail = 0;
-
-        // set up a reentrantable lock for fb
-        pthread_mutexattr_t fb_attr;
-        pthread_mutexattr_init (&fb_attr);
-        pthread_mutexattr_settype (&fb_attr, PTHREAD_MUTEX_RECURSIVE);
-        if (pthread_mutex_init (&fb_lock, &fb_attr)) {
-            ::printf ("fb_lock: %s\n", strerror(errno));
-            exit(1);
-        }
-
-        // start with default font
-        current_font = &Courier_Prime_Sans6pt7b;
-
-        // start X11 thread
-        pthread_t tid;
-        int e = pthread_create (&tid, NULL, fbThreadHelper, this);
-        if (e) {
-            ::printf ("fbThreadhelper: %s\n", strerror(e));
-            exit(1);
-        }
+        initCanvasAndStage();
+        initInputLocks();
+        initFBLockAndThread();
 
         // everything is ready
         return (true);
@@ -331,21 +357,7 @@ bool Adafruit_RA8875::begin (int not_used)
         FB_Y0 = (fb_si.yres - FB_YRES)/2;
         fb_nbytes = FB_XRES * FB_YRES * BYTESPFBPIX;
 
-	// get memory for canvas where the drawing methods update their pixels
-	fb_canvas = (fbpix_t *) malloc (fb_nbytes);
-	if (!fb_canvas) {
-	    ::printf ("Can not malloc(%d) for canvas\n", fb_nbytes);
-	    exit(1);
-	}
-	memset (fb_canvas, 0, fb_nbytes);       // black
-
-	// get memory for the staging area used to find dirty pixels
-	fb_stage = (fbpix_t *) malloc (fb_nbytes);
-	if (!fb_stage) {
-	    ::printf ("Can not malloc(%d) for stage\n", fb_nbytes);
-	    exit(1);
-	}
-	memset (fb_stage, 1, fb_nbytes);        // unlikely color
+	initCanvasAndStage();
 
 	// create XImage using staging area
 	img = XCreateImage(display, visual, visdepth, ZPixmap, 0, (char*)fb_stage, FB_XRES, FB_YRES,
@@ -428,37 +440,8 @@ bool Adafruit_RA8875::begin (int not_used)
         wmDeleteMessage = XInternAtom(display, "WM_DELETE_WINDOW", False);
         XSetWMProtocols(display, win, &wmDeleteMessage, 1);
 
-	// prep for mouse and keyboard info
-	if (pthread_mutex_init (&mouse_lock, NULL)) {
-	    ::printf ("mouse_lock: %s\n", strerror(errno));
-	    exit(1);
-	}
-	mouse_downs = mouse_ups = 0;
-	if (pthread_mutex_init (&kb_lock, NULL)) {
-	    ::printf ("kb_lock: %s\n", strerror(errno));
-	    exit(1);
-	}
-	kb_qhead = kb_qtail = 0;
-
-	// set up a reentrantable lock for fb
-	pthread_mutexattr_t fb_attr;
-	pthread_mutexattr_init (&fb_attr);
-	pthread_mutexattr_settype (&fb_attr, PTHREAD_MUTEX_RECURSIVE);
-	if (pthread_mutex_init (&fb_lock, &fb_attr)) {
-	    ::printf ("fb_lock: %s\n", strerror(errno));
-	    exit(1);
-	}
-
-	// start with default font
-	current_font = &Courier_Prime_Sans6pt7b;
-
-	// start X11 thread
-	pthread_t tid;
-	int e = pthread_create (&tid, NULL, fbThreadHelper, this);
-	if (e) {
-	    ::printf ("fbThreadhelper: %s\n", strerror(e));
-	    exit(1);
-	}
+	initInputLocks();
+	initFBLockAndThread();
 
 	// everything is ready
 	return (true);
@@ -551,42 +534,15 @@ bool Adafruit_RA8875::begin (int not_used)
 
 	// make backing buffers
         fb_nbytes = FB_XRES * FB_YRES * sizeof(*fb_canvas);
-	fb_canvas = (fbpix_t *) malloc (fb_nbytes);
-	if (!fb_canvas) {
-	    ::printf ("Can not malloc(%d) for canvas\n", fb_nbytes);
-	    close(fb_fd);
-	    exit(1);
-	}
-	memset (fb_canvas, 0, fb_nbytes);       // black
-	fb_stage = (fbpix_t *) malloc (fb_nbytes);
+	initCanvasAndStage();
 	fb_cursor = (fbpix_t *) malloc (fb_nbytes);
-	if (!fb_stage || !fb_cursor) {
-	    ::printf ("Can not malloc(%d) for stage or cursor\n", fb_nbytes);
-	    close(fb_fd);
-	    exit(1);
-	}
-	memset (fb_stage, 1, fb_nbytes);        // unlikely color
-
-	// set up a reentrantable lock
-	pthread_mutexattr_t fb_attr;
-	pthread_mutexattr_init (&fb_attr);
-	pthread_mutexattr_settype (&fb_attr, PTHREAD_MUTEX_RECURSIVE);
-	if (pthread_mutex_init (&fb_lock, &fb_attr)) {
-	    ::printf ("fb_lock: %s\n", strerror(errno));
+	if (!fb_cursor) {
+	    ::printf ("Can not malloc(%d) for cursor\n", fb_nbytes);
 	    close(fb_fd);
 	    exit(1);
 	}
 
-	// start with default font
-	current_font = &Courier_Prime_Sans6pt7b;
-
-	// start fb thread
-	e = pthread_create (&tid, NULL, fbThreadHelper, this);
-	if (e) {
-	    ::printf ("fbThreadhelper: %s\n", strerror(e));
-	    close(fb_fd);
-	    exit(1);
-	}
+	initFBLockAndThread();
 
         // capture screen size
         screen_w = fb_si.xres;
@@ -1218,6 +1174,59 @@ uint16_t color16)
 	pthread_mutex_unlock (&fb_lock);
 }
 
+/* until endRecolor(), all drawing only changes pixels that are now old1 or old2, so whatever else has
+ * since been drawn on top of something stays there when that something is redrawn.
+ * N.B. holds fb_lock so drawing by other threads is not affected.
+ */
+void Adafruit_RA8875::beginRecolor (uint16_t old1, uint16_t old2)
+{
+	pthread_mutex_lock(&fb_lock);
+	recolor_old1 = grayfb (RGB16TOFBPIX(old1));
+	recolor_old2 = grayfb (RGB16TOFBPIX(old2));
+	recolor_on = true;
+}
+
+/* end beginRecolor()
+ */
+void Adafruit_RA8875::endRecolor (void)
+{
+	recolor_on = false;
+	pthread_mutex_unlock (&fb_lock);
+}
+
+/* until endSave(), remember each pixel plotfb changes so restoreSaved() can lift that drawing off again.
+ * N.B. holds fb_lock so drawing by other threads is not saved.
+ */
+void Adafruit_RA8875::beginSave (void)
+{
+	pthread_mutex_lock(&fb_lock);
+	save_on = true;
+}
+
+/* end beginSave()
+ */
+void Adafruit_RA8875::endSave (void)
+{
+	save_on = false;
+	pthread_mutex_unlock (&fb_lock);
+}
+
+/* put back the pixels changed since beginSave(), except any something else has since drawn over.
+ */
+void Adafruit_RA8875::restoreSaved (void)
+{
+	pthread_mutex_lock(&fb_lock);
+	    for (size_t i = saved_pix.size(); i-- > 0; ) {      // newest first so the oldest .was wins
+		fbpix_t &pix = fb_canvas[saved_pix[i].y*FB_XRES + saved_pix[i].x];
+		if (pix == saved_pix[i].now)
+		    pix = saved_pix[i].was;
+	    }
+	    if (!saved_pix.empty())
+		fb_dirty = true;
+	    saved_pix.clear();
+	pthread_mutex_unlock (&fb_lock);
+}
+
 /* Adafruit's drawRect of width w draws from x0 through x0+w-1, ie, it draws w pixels wide and skips w-2
  */
 void Adafruit_RA8875::drawRect(int16_t x0, int16_t y0, int16_t w, int16_t h, uint16_t color16)
@@ -1761,11 +1770,10 @@ int16_t thick, fbpix_t color)
 
 
 
-/* place the given raw pixel at the given raw frame buffer location.
+/* return the given pixel after applying gray_type
  */
-void Adafruit_RA8875::plotfb (int16_t x, int16_t y, fbpix_t color)
+fbpix_t Adafruit_RA8875::grayfb (fbpix_t color)
 {
-        // perform gray_type
         switch (gray_type) {
         case GRAY_OFF:
         case GRAY_MAP:
@@ -1781,12 +1789,24 @@ void Adafruit_RA8875::plotfb (int16_t x, int16_t y, fbpix_t color)
             }
             break;
         }
+        return (color);
+}
 
-        int index = y*FB_XRES + x;
-        if (index < 0 || index >= FB_XRES*FB_YRES)
-            ::printf ("no! %d %d\n", x, y);
-        else
-            fb_canvas[index] = color;
+/* place the given raw pixel at the given raw frame buffer location.
+ */
+void Adafruit_RA8875::plotfb (int16_t x, int16_t y, fbpix_t color)
+{
+        color = grayfb (color);
+
+        // clip each axis, else a pixel past the right edge wraps to the left edge of the next row
+        if (x < 0 || x >= FB_XRES || y < 0 || y >= FB_YRES)
+            return;
+        fbpix_t &pix = fb_canvas[y*FB_XRES + x];
+        if (recolor_on && pix != recolor_old1 && pix != recolor_old2)
+            return;
+        if (save_on && pix != color)
+            saved_pix.push_back ({x, y, pix, color});
+        pix = color;
 }
 
 /* plot hi res earth lat0,lng0 at app's screen location x0,y0.
@@ -1896,7 +1916,7 @@ void Adafruit_RA8875::drawPR(void)
         // if you know of a better way with mutexes etc let me know
         pr_draw = true;
         while (pr_draw)
-            usleep (1000);
+            usleep (10000);             // the drawing thread only looks every REFRESH_US
 }
 
 
@@ -1961,67 +1981,52 @@ void *Adafruit_RA8875::fbThreadHelper(void *me)
 // _USE_X11
 void Adafruit_RA8875::drawCanvas()
 {
-        // send one block containing the rectangular bounding box of the changed pixels. smaller
-        // transations would send fewer pixels but each transaction is expensive.. found no happy medium.
+        // send just the tiles that contain changed pixels, joining neighbors in each row of tiles.
+        // one box around all changes would be nearly the whole screen for a long thin change, eg, a
+        // satellite path.
+        #define CANVAS_TILE 32                  // pixels on each side
 
-        bool any_change = false;
+        for (int ty = 0; ty < FB_YRES; ty += CANVAS_TILE) {
 
-        // bounding box
-        int bb_x0 = 0, bb_y0 = 0, bb_x1 = 0, bb_y1 = 0;
+            bool dirty[(FB_XRES+CANVAS_TILE-1)/CANVAS_TILE] = {};
+            const int n_dirty = sizeof(dirty)/sizeof(dirty[0]);
+            const int ty1 = ty + CANVAS_TILE < FB_YRES ? ty + CANVAS_TILE : FB_YRES;
 
-        for (int y = 0; y < FB_YRES; y++) {
+            for (int y = ty; y < ty1; y++) {
 
-            // we assume protected region is at lower right
-            int max_x = pr_draw || pr_w == 0 || y < pr_y ? FB_XRES : pr_x;
+                // we assume protected region is at lower right
+                int max_x = pr_draw || pr_w == 0 || y < pr_y ? FB_XRES : pr_x;
 
-            // handy start of this row
-            fbpix_t *stage_p = &fb_stage[y*FB_XRES];
-            fbpix_t *canvas_p = &fb_canvas[y*FB_XRES];
+                // handy start of this row
+                fbpix_t *stage_p = &fb_stage[y*FB_XRES];
+                fbpix_t *canvas_p = &fb_canvas[y*FB_XRES];
 
-            for (int x = 0; x < FB_XRES; x++) {
+                for (int x = 0; x < FB_XRES; x++) {
 
-                int max_y = pr_draw || pr_h == 0 || x < pr_x ? FB_YRES : pr_y;
-                if (x >= max_x && y >= max_y)
-                    continue;
+                    int max_y = pr_draw || pr_h == 0 || x < pr_x ? FB_YRES : pr_y;
+                    if (x >= max_x && y >= max_y)
+                        continue;
 
-                if (stage_p[x] != canvas_p[x]) {
-
-                    // update pixel
-                    stage_p[x] = canvas_p[x];
-
-                    // update bounding box
-                    if (!any_change) {
-                        bb_x0 = bb_x1 = x;
-                        bb_y0 = bb_y1 = y;
+                    if (stage_p[x] != canvas_p[x]) {
+                        stage_p[x] = canvas_p[x];
+                        dirty[x/CANVAS_TILE] = true;
                     }
-                    if (x < bb_x0)
-                        bb_x0 = x;
-                    if (x > bb_x1)
-                        bb_x1 = x;
-                    if (y > bb_y1)
-                        bb_y1 = y;
-                    // y can't get any smaller
-
-                    // found something to do
-                    any_change = true;
                 }
             }
-        }
 
-        if (any_change) {
-
-            // update bounding box (inclusive of both edges)
-            int nx = bb_x1-bb_x0+1;
-            int ny = bb_y1-bb_y0+1;
-            XPutImage(display, pixmap, black_gc, img, bb_x0, bb_y0, bb_x0, bb_y0, nx, ny);
-            XCopyArea(display, pixmap, win, black_gc, bb_x0, bb_y0, nx, ny, FB_X0+bb_x0, FB_Y0+bb_y0);
-
-            // struct timeval tv;
-            // gettimeofday(&tv, NULL);
-            // ::printf ("XCopyArea %ld.%06ld [%6d, %6d] %6d x %6d = %6d\n", tv.tv_sec, tv.tv_usec, bb_x0, bb_y0, nx, ny, nx*ny);
-
-            // let server catch up before next loop
-            XSync (display, false);
+            // send each run of dirty tiles.
+            // N.B. sync each one, else X compositors can merge them back into one big box
+            for (int c = 0; c < n_dirty; c++) {
+                if (!dirty[c])
+                    continue;
+                int x0 = c*CANVAS_TILE;
+                while (c < n_dirty && dirty[c])
+                    c++;
+                int x1 = c*CANVAS_TILE < FB_XRES ? c*CANVAS_TILE : FB_XRES;
+                XPutImage(display, pixmap, black_gc, img, x0, ty, x0, ty, x1-x0, ty1-ty);
+                XCopyArea(display, pixmap, win, black_gc, x0, ty, x1-x0, ty1-ty, FB_X0+x0, FB_Y0+ty);
+                XSync (display, false);
+            }
         }
 }
 
@@ -2575,9 +2580,11 @@ void Adafruit_RA8875::fbThread ()
             // show any changes
             pthread_mutex_lock (&fb_lock);
                 if (fb_dirty || pr_draw) {
+                    uint32_t seq = wasmFrameBegin();
                     drawCanvas();
                     fb_dirty = false;
                     pr_draw = false;
+                    wasmFrameEnd(seq);
                 }
             pthread_mutex_unlock (&fb_lock);
 
@@ -2608,6 +2615,15 @@ void Adafruit_RA8875::drawCanvas()
             }
         }
 }
+
+#if defined(_IS_WASM)
+// _WEB_ONLY browser build accessors, see wasm_glue.cpp
+std::atomic<uint32_t> wasm_frames{0};
+const void *Adafruit_RA8875::wasmStage(void) { return (fb_stage); }
+int Adafruit_RA8875::wasmStageW(void) { return (FB_XRES); }
+int Adafruit_RA8875::wasmStageH(void) { return (FB_YRES); }
+int Adafruit_RA8875::wasmStageBPP(void) { return (BYTESPFBPIX); }
+#endif
 
 // _WEB_ONLY
 void Adafruit_RA8875::X11OptionsEngageNow (bool fs)

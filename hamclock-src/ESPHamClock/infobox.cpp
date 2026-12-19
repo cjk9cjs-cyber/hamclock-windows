@@ -113,6 +113,22 @@ static void drawIB_WX (const LatLong &ll, uint16_t tx, int dy, int max_ty, uint1
     }
 }
 
+/* show the North American time zone and its time now, if that is the grid style and we are over a zone.
+ * update ty by dy for each row used.
+ */
+static void drawIB_NATZ (const LatLong &ll, uint16_t tx, int dy, uint16_t &ty)
+{
+    int zone;
+    if (mapgrid_choice == MAPGRID_NATZ && findNATZone (ll, &zone)) {
+        char abbr[8], tm[8];
+        getNATZTime (zone, abbr, sizeof(abbr), tm, sizeof(tm));
+        tft.setCursor (tx, ty += dy);
+        tft.printf ("TZ  %5s", abbr);
+        tft.setCursor (tx, ty += dy);
+        tft.printf ("Now%6s", tm);
+    }
+}
+
 /* drawMouseLoc() helper to show local mean time.
  * update ty by dy for each row used.
  */
@@ -165,8 +181,7 @@ static bool drawIB_City (LatLong &ll, SCoord &ms, const SBox &info_b, uint16_t &
     // get city info if one is near
     LatLong city_ll;
     SCoord city_ms;
-    int max_cl;
-    const char *city = getNearestCity (ll, city_ll, &max_cl);
+    const char *city = getNearestCity (ll, city_ll, NULL);
     if (city) {
         // update caller unless not over map
         ll2s (city_ll, city_ms, CDOT_R);
@@ -175,17 +190,17 @@ static bool drawIB_City (LatLong &ll, SCoord &ms, const SBox &info_b, uint16_t &
             uint16_t min_x = info_b.x + info_b.w + CDOT_R;
             uint16_t min_y = info_b.y + info_b.h + CDOT_R;
             if (city_ms.x > min_x || city_ms.y > min_y) {
-                // ok! pass back new location and max name width
+                // ok! pass back new location and name bar width
                 ll = city_ll;
                 ms = city_ms;
-                names_w = max_cl * 6;           // * font width
+                uint16_t c_w = getTextWidth (city);
+                names_w = c_w + 8;              // just wide enough for this name
                 uint16_t names_x = map_b.x + (map_b.w-names_w)/2;
                 // dot
                 tft.fillCircle (city_ms.x, city_ms.y, CDOT_R, RA8875_RED);
                 // name background
                 tft.fillRect (names_x, names_y, names_w, 14, RA8875_BLACK);
                 // name
-                uint16_t c_w = getTextWidth (city);
                 tft.setCursor (map_b.x + (map_b.w-c_w)/2, names_y + 3);
                 tft.print(city);
             } else {
@@ -373,6 +388,9 @@ static void drawIB_DXPed (const SBox &minfo_b, const DXPedEntry *dxp, const SCoo
             tft.setCursor (tx+IB_INDENT, ty += IB_LINEDY);
             tft.printf ("ITU %5d", ituzone_n);
         }
+
+        // time zone
+        drawIB_NATZ (dxp->ll, tx+IB_INDENT, IB_LINEDY, ty);
 
         // show local time
         drawIB_LMT (dxp->ll, tx+IB_INDENT, IB_LINEDY, ty);
@@ -640,6 +658,9 @@ static void drawIB_Loc (const SBox &minfo_b, const LatLong &ll, const SCoord &ms
         tft.printf ("ITU %5d", ituzone_n);
     }
 
+    // time zone
+    drawIB_NATZ (ll, tx+IB_INDENT, IB_LINEDY, ty);
+
     // show local time
     drawIB_LMT (ll, tx+IB_INDENT, IB_LINEDY, ty);
 
@@ -664,6 +685,16 @@ static void drawIB_Loc (const SBox &minfo_b, const LatLong &ll, const SCoord &ms
     drawSBox (minfo_b, RA8875_WHITE);
 }
 
+/* erase the parts of box a map sweep does not repaint, ie, outside the globe when not mercator
+ */
+static void eraseOffGlobe (const SBox &box)
+{
+    for (uint16_t y = box.y; y < box.y + box.h; y++)
+        for (uint16_t x = box.x; x < box.x + box.w; x++)
+            if (!overGlobe (SCoord{x, y}))
+                tft.drawPixel (x, y, RA8875_BLACK);
+}
+
 /* draw local information about the current cursor position over the world map or pane spot.
  * called after every map draw so we only have to erase parts of azm outside the hemispheres.
  */
@@ -675,8 +706,9 @@ void drawInfoBox()
     SBox minfo_b = {tx, ty, (uint16_t)(view_btn_b.w-1), IB_LINEDY*IB_NLINES+2};
     ty += 2;                                            // top border
 
-    // then set size and location of the city names bar at same y
-    const uint16_t names_y = view_btn_b.y;
+    // city names bar goes just below the View row: that row also holds the on-map badges
+    // (Borders, Fires, WEFAX, Wind, ADS-B), which are drawn after us and would cover it
+    const uint16_t names_y = view_btn_b.y + view_btn_b.h;
     const uint16_t names_h = 14;
     static uint16_t names_w = 500;                      // might be updated via getNearestCity()
     uint16_t names_x = map_b.x + (map_b.w-names_w)/2;   // centered also "
@@ -755,7 +787,7 @@ void drawInfoBox()
 
     // erase any previous city then reset was_city as flag for next time
     if (was_city) {
-        tft.fillRect (names_x, names_y, names_w, names_h, RA8875_BLACK);
+        eraseOffGlobe ({names_x, names_y, names_w, names_h});
         was_city = false;
     }
 
@@ -766,12 +798,17 @@ void drawInfoBox()
             drawZone (ZONE_CQ, EARTH_GRIDC00, cqzone_n);
         if (mapgrid_choice == MAPGRID_ITUZONES && findZoneNumber (ZONE_ITU, ms, &ituzone_n))
             drawZone (ZONE_ITU, EARTH_GRIDC00, ituzone_n);
+        int natz_n = 0;
+        if (mapgrid_choice == MAPGRID_NATZ && findNATZone (ll, &natz_n))
+            drawNATZHighlight (natz_n);
     }
 
     // erase menu area if going to show new data or clean up edges when not mercator
     static bool drew_menu;
-    if (draw_info || (map_proj != MAPP_MERCATOR && drew_menu))
+    if (draw_info)
         fillSBox (minfo_b, RA8875_BLACK);
+    else if (drew_menu)
+        eraseOffGlobe (minfo_b);
     drew_menu = draw_info;
 
     // mark map spot if any

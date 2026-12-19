@@ -5,6 +5,8 @@
 
 #include "HamClock.h"
 
+#define BIGDIALOGS_ON   0xB6            // NV_BIGDIALOGS value for on, anything else is off
+
 /* defaults
  */
 #define DEF_SSID        "FiOS-9QRT4-Guest"
@@ -428,8 +430,7 @@ typedef enum {
     CSELGRN_SPR,
     CSELBLU_SPR,
 
-    // page "7" -- HamAlert's own dedicated page (index HAMALERT_PAGE), so it never has to
-    // compete for space with anything else again
+    // page "7" -- HamAlert (index HAMALERT_PAGE)
     HAMALERTUSER_SPR,
     HAMALERTPASSWD_SPR,
 
@@ -577,7 +578,7 @@ static StringPrompt string_pr[N_SPR] = {
     {5, {CSEL_VX, CSEL_VYB, 0, PR_H}, {CSEL_VX, CSEL_VYB, 80, PR_H}, NULL, NULL, 0, 0, 0,
                 "Enter magnitude of blue on a scale of 0-255"},                                   // shadowed
 
-    // "page 7" -- index 6 -- HAMALERT_PAGE, entirely dedicated to HamAlert. Plenty of clean,
+    // "page 7" -- index 6 -- HAMALERT_PAGE. Plenty of clean,
     // empty space here, so both fields get generous width with room to spare -- no cramming,
     // no sharing a row with anything else, nowhere near the keyboard's top edge (KB_Y0). Left
     // an extra blank row between them (row 3 instead of row 2) since the tight, code-standard
@@ -701,7 +702,14 @@ typedef enum {
     SHOWPLANETS_BPR,
     WEFAX_ENABLE_BPR,
 
+    BIGDIALOGS_BPR,
+    MAPBADGES_BPR,
+
     // page "6" -- color editor
+
+    // page "7"
+    SATANIM_BPR,
+    PSKOTHERCALL_BPR,
 
     N_BPR,                                      // number of fields
 
@@ -1031,11 +1039,24 @@ static BoolPrompt bool_pr[N_BPR] = {
     {4, {400, R2Y(12), 190, PR_H}, {590, R2Y(12), 85, PR_H}, false, "WEFAX?", "No", "Yes", NOMATE,
                     "Whether to offer the WEFAX chart viewer badge when the Weather map style is active"},
 
+    {4, { 10, R2Y(13), 190, PR_H}, {200, R2Y(13), 170, PR_H}, false, "Big dialogs?", "No", "Yes", NOMATE,
+                    "Whether menus fill the screen with large, touch-friendly rows (menus with text entry stay normal size)"},
+
+    {4, {400, R2Y(13), 190, PR_H}, {590, R2Y(13), 170, PR_H}, false, "Map badges?", "No", "Yes", NOMATE,
+                    "Whether to show the Borders, Fires, WEFAX, Wind and ADS-B buttons along the top of the map"},
+
 
 
     // "page 6" -- index 5
 
     // "page 7" -- index 6
+
+    {6, {10, R2Y(5), 370, PR_H}, {390, R2Y(5), 60, PR_H}, false, "Animate satellite paths?", "No", "Yes", NOMATE,
+                    "Whether the dashes march along each satellite path, else show a plain solid path"},
+
+    {6, {10, R2Y(6), 370, PR_H}, {390, R2Y(6), 60, PR_H}, false, "Look up other calls in Live Spots?", "No", "Yes", NOMATE,
+                    "Whether tapping the call in Live Spots lets you show PSK, WSPR or RBN spots for a "
+                    "different call, else always show your own"},
 
     // on/off table
 
@@ -1735,6 +1756,32 @@ static void drawDoneButton(bool on)
 
 /* return whether the given bool prompt is currently relevant
  */
+#if defined(_USE_X11)
+static const bool has_x11 = true;
+#else
+static const bool has_x11 = false;
+#endif
+#if defined(_SUPPORT_KX3)
+static const bool has_kx3 = true;
+#else
+static const bool has_kx3 = false;
+#endif
+#if defined(_SUPPORT_NATIVE_GPIO)
+static const bool has_native_gpio = true;
+#else
+static const bool has_native_gpio = false;
+#endif
+#if defined(_WIFI_NEVER)
+static const bool wifi_never = true;
+#else
+static const bool wifi_never = false;
+#endif
+#if defined(_WIFI_ASK)
+static const bool wifi_ask = true;
+#else
+static const bool wifi_ask = false;
+#endif
+
 static bool boolIsRelevant (BoolPrompt *bp)
 {
     if (bp->page != cur_page)
@@ -1742,19 +1789,11 @@ static bool boolIsRelevant (BoolPrompt *bp)
 
 #if !defined (_SHOW_ALL)
 
-#if !defined(_USE_X11)
-    if (bp == &bool_pr[X11_FULLSCRN_BPR])
+    if (bp == &bool_pr[X11_FULLSCRN_BPR] && !has_x11)
         return (false);
-#endif
 
-    if (bp == &bool_pr[WIFI_BPR]) {
-        #if defined(_WIFI_ALWAYS) || defined(_WIFI_NEVER)
-            return (false);
-        #endif
-        #if defined(_WIFI_ASK)
-            return (good_wpa);
-        #endif
-    }
+    if (bp == &bool_pr[WIFI_BPR])
+        return (wifi_ask ? good_wpa : false);
 
     if (bp == &bool_pr[CLISUDP_BPR]) {
         if (!bool_pr[CLUSTER_BPR].state)
@@ -1778,21 +1817,12 @@ static bool boolIsRelevant (BoolPrompt *bp)
             return (false);
     }
 
-    if (bp == &bool_pr[KX3A_BPR]) {
-        #if !defined(_SUPPORT_KX3)
-            return (false);
-        #else
-            return (bool_pr[GPIOOK_BPR].state);
-        #endif
-    }
+    if (bp == &bool_pr[KX3A_BPR])
+        return (has_kx3 && bool_pr[GPIOOK_BPR].state);
 
     if (bp == &bool_pr[KX3B_BPR]) {
-        #if !defined(_SUPPORT_KX3)
+        if (!has_kx3 || !bool_pr[KX3A_BPR].state || !bool_pr[GPIOOK_BPR].state)
             return (false);
-        #else
-            if (!bool_pr[KX3A_BPR].state || !bool_pr[GPIOOK_BPR].state)
-                return (false);
-        #endif
     }
 
     if (bp == &bool_pr[DATEFMT_DMYYMD_BPR]) {
@@ -1801,11 +1831,8 @@ static bool boolIsRelevant (BoolPrompt *bp)
             return (false);
     }
 
-    if (bp == &bool_pr[GPIOOK_BPR]) {
-        #if !defined(_SUPPORT_NATIVE_GPIO)
-            return (false);
-        #endif
-    }
+    if (bp == &bool_pr[GPIOOK_BPR] && !has_native_gpio)
+        return (false);
 
     if (bp == &bool_pr[GPSDFOLLOW_BPR]) {
         if (!bool_pr[GPSDON_BPR].state)
@@ -1843,13 +1870,8 @@ static bool stringIsRelevant (StringPrompt *sp)
 #if !defined (_SHOW_ALL)
 
     if (sp == &string_pr[WIFISSID_SPR] || sp == &string_pr[WIFIPASS_SPR]) {
-        #if defined(_WIFI_NEVER)
+        if (wifi_never || (wifi_ask && !bool_pr[WIFI_BPR].state))
             return (false);
-        #endif
-        #if defined(_WIFI_ASK)
-            if (!bool_pr[WIFI_BPR].state)
-                return (false);
-        #endif
     }
 
     if (sp == &string_pr[DXHOST_SPR]) {
@@ -2061,6 +2083,13 @@ static void nextTabFocus (bool backwards)
         {       &string_pr[CSELRED_SPR], NULL},
         {       &string_pr[CSELGRN_SPR], NULL},
         {       &string_pr[CSELBLU_SPR], NULL},
+
+        // page 7
+
+        {       &string_pr[HAMALERTUSER_SPR], NULL},
+        {       &string_pr[HAMALERTPASSWD_SPR], NULL},
+        { NULL, &bool_pr[SATANIM_BPR] },
+        { NULL, &bool_pr[PSKOTHERCALL_BPR] },
 
     };
     #define N_TAB_FIELDS    NARRAY(tab_fields)
@@ -2593,27 +2622,29 @@ static bool s2char (SCoord &s, char &kbchar)
         }
     }
 
-    // check a few more special boxes
-
-    if (inBox (s, space_b)) {
-        kbchar = CHAR_SPACE;
-        return (true);
-    }
-    if (inBox (s, delete_b)) {
-        kbchar = CHAR_DEL;
-        return (true);
-    }
-    if (inBox (s, left_b)) {
-        kbchar = CHAR_LEFT;
-        return (true);
-    }
-    if (inBox (s, right_b)) {
-        kbchar = CHAR_RIGHT;
-        return (true);
-    }
+    // Done is on every page but the editing keys only exist where a keyboard is drawn; elsewhere they would
+    // swallow taps on controls in the same screen area, eg the bottom row of the bools page
     if (inBox (s, done_b)) {
         kbchar = CHAR_NL;
         return (true);
+    }
+    if ((cur_page >= KBPAGE_FIRST && cur_page <= KBPAGE_LAST) || cur_page == HAMALERT_PAGE) {
+        if (inBox (s, space_b)) {
+            kbchar = CHAR_SPACE;
+            return (true);
+        }
+        if (inBox (s, delete_b)) {
+            kbchar = CHAR_DEL;
+            return (true);
+        }
+        if (inBox (s, left_b)) {
+            kbchar = CHAR_LEFT;
+            return (true);
+        }
+        if (inBox (s, right_b)) {
+            kbchar = CHAR_RIGHT;
+            return (true);
+        }
     }
 
     // s is not on the virtual keyboard
@@ -2850,8 +2881,8 @@ static void drawNTPPrompts (void)
 static void drawCurrentPageFields()
 {
     {
-        // "HamAlert User:" (row 1) and "HamAlert Password:" (row 2) on their own dedicated page
-        // (HAMALERT_PAGE), left-aligned at x=10. Nothing else is ever on this page, so the value
+        // "HamAlert User:" (row 1) and "HamAlert Password:" (row 3) on HAMALERT_PAGE,
+        // left-aligned at x=10. Nothing else is ever on these rows, so the value
         // boxes extend generously toward the right edge rather than being squeezed. x/w are still
         // computed from the font's real measured label width so nothing is hand-guessed.
         StringPrompt &su = string_pr[HAMALERTUSER_SPR];
@@ -4929,6 +4960,35 @@ static void initSetup()
     }
     bool_pr[SHOWPLANETS_BPR].state = (show_planets != 0);
 
+    // on only if Setup stored BIGDIALOGS_ON, so a stray value left in this slot can not turn it on
+    uint8_t big_dialogs;
+    if (!NVReadUInt8 (NV_BIGDIALOGS, &big_dialogs)) {
+        big_dialogs = 0;
+        NVWriteUInt8 (NV_BIGDIALOGS, big_dialogs);
+    }
+    bool_pr[BIGDIALOGS_BPR].state = (big_dialogs == BIGDIALOGS_ON);
+
+    uint8_t map_badges;
+    if (!NVReadUInt8 (NV_MAPBADGES, &map_badges)) {
+        map_badges = 1;                             // default Yes, matching prior behavior
+        NVWriteUInt8 (NV_MAPBADGES, map_badges);
+    }
+    bool_pr[MAPBADGES_BPR].state = (map_badges != 0);
+
+    uint8_t sat_anim;
+    if (!NVReadUInt8 (NV_SATANIM, &sat_anim)) {
+        sat_anim = 1;                               // default Yes
+        NVWriteUInt8 (NV_SATANIM, sat_anim);
+    }
+    bool_pr[SATANIM_BPR].state = (sat_anim != 0);
+
+    uint8_t psk_othercall;
+    if (!NVReadUInt8 (NV_PSK_OTHERCALL, &psk_othercall)) {
+        psk_othercall = 1;                          // default Yes
+        NVWriteUInt8 (NV_PSK_OTHERCALL, psk_othercall);
+    }
+    bool_pr[PSKOTHERCALL_BPR].state = (psk_othercall != 0);
+
     uint8_t wefax_enable;
     if (!NVReadUInt8 (NV_WEFAX_ENABLE, &wefax_enable)) {
         wefax_enable = 1;                          // default On -- NVWriteUInt8 below makes this
@@ -5334,10 +5394,8 @@ static void runSetup()
             if (sp) {
                 drawStringInBox ("Paste", paste_b, true, RA8875_CYAN);
                 char paste_buf[128];
-                bool got_clip = false;
-#if defined(_IS_ANDROID)
-                got_clip = android_get_clipboard (paste_buf, sizeof(paste_buf));
-#endif
+                bool got_clip = hamclock_get_clipboard_hook
+                                && hamclock_get_clipboard_hook (paste_buf, sizeof(paste_buf));
                 if (got_clip) {
                     strTrimAll (paste_buf);
                     bool truncated = false;
@@ -5669,8 +5727,7 @@ static void runSetup()
                 changePage (cur_page);
             } 
 
-          #if defined(_WIFI_ASK)
-            else if (bp == &bool_pr[WIFI_BPR]) {
+            else if (wifi_ask && bp == &bool_pr[WIFI_BPR]) {
                 // show/hide wifi prompts
                 if (bp->state) {
                     eraseBPState (&bool_pr[WIFI_BPR]);
@@ -5682,10 +5739,8 @@ static void runSetup()
                     drawBPState (&bool_pr[WIFI_BPR]);
                 }
             }
-          #endif // _WIFI_ASK
 
-          #if defined(_SUPPORT_KX3)
-            else if (bp == &bool_pr[KX3A_BPR]) {
+            else if (has_kx3 && bp == &bool_pr[KX3A_BPR]) {
                 // show/hide baud rate but honor GPIOOK
                 if (bool_pr[GPIOOK_BPR].state) {
                     drawEntangledBools(&bool_pr[KX3A_BPR], &bool_pr[KX3B_BPR]);
@@ -5695,7 +5750,6 @@ static void runSetup()
                     drawBPPromptState (&bool_pr[KX3A_BPR]);
                 }
             }
-          #endif // _SUPPORT_KX3
 
         } else if (tappedSPEye (ui.tap, &sp)) {
 
@@ -5861,6 +5915,10 @@ static void saveParams2NV()
     NVWriteUInt8 (NV_MAPROTP, getMapRotationPeriod());
     NVWriteUInt8 (NV_SHOWPIP, showPIP());
     NVWriteUInt8 (NV_SHOWPLANETS, showPlanets());
+    NVWriteUInt8 (NV_BIGDIALOGS, bigDialogs() ? BIGDIALOGS_ON : 0);
+    NVWriteUInt8 (NV_MAPBADGES, mapBadges());
+    NVWriteUInt8 (NV_SATANIM, animateSatPaths());
+    NVWriteUInt8 (NV_PSK_OTHERCALL, liveSpotsOtherCall());
     NVWriteUInt8 (NV_WEFAX_ENABLE, wefaxEnabled());
     NVWriteUInt8 (NV_AUTOMAP, autoMap());
     NVWriteUInt8 (NV_GRAYDPY, (uint8_t)getGrayDisplay());
@@ -6340,6 +6398,9 @@ bool useLocalNTPHost()
  */
 bool useOSTime()
 {
+#if defined(NO_NTP)
+    return (true);              // no UDP for NTP; rely on OS/browser clock
+#endif
     return (strcmp (getEntangledValue (NTPA_BPR, NTPB_BPR), ntp_sn[NTPSC_OS]) == 0);
 }
 
@@ -6838,6 +6899,34 @@ bool showPIP()
 bool showPlanets()
 {
     return (bool_pr[SHOWPLANETS_BPR].state);
+}
+
+/* return whether menus should use the large full-screen touch-friendly layout
+ */
+bool bigDialogs()
+{
+    return (bool_pr[BIGDIALOGS_BPR].state);
+}
+
+/* return whether to show the on-map badges: Borders, Fires, WEFAX, Wind, ADS-B
+ */
+bool mapBadges()
+{
+    return (bool_pr[MAPBADGES_BPR].state);
+}
+
+/* return whether to animate satellite paths
+ */
+bool animateSatPaths()
+{
+    return (bool_pr[SATANIM_BPR].state);
+}
+
+/* return whether Live Spots may show spots for some call other than DE
+ */
+bool liveSpotsOtherCall()
+{
+    return (bool_pr[PSKOTHERCALL_BPR].state);
 }
 
 /* return whether the WEFAX feature is enabled at all (Setup screen master switch)

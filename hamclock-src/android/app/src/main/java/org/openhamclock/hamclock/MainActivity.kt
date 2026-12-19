@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.KeyEvent
+import android.view.PointerIcon
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -105,6 +106,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnErrorSettings: Button
     @Volatile private var isEmbedVisible = false
     internal lateinit var appUpdateHelper: AppUpdateHelper
+    private lateinit var batteryIndicatorController: BatteryIndicatorController
 
     private var settingsPanelController: SettingsPanelController? = null
     val isSettingsDialogOpen: Boolean
@@ -134,20 +136,39 @@ class MainActivity : AppCompatActivity() {
             startNativeBackend()
         } else {
             settingsPanelController?.onLocationPermissionResult()
+            if (hasLocationPermission()) {
+                refreshDeLocationFromHost()
+            }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val initialResolution = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(SettingsPanelController.PREF_RESOLUTION, HamClockNative.DEFAULT_RESOLUTION)
+        HamClockNative.load(initialResolution)
         setContentView(R.layout.activity_main)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemUI()
 
         webView = findViewById(R.id.hamclock_webview)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            // Request standard arrow pointer on Fire OS 6+ (API 24+) where manifest meta-data alone can be ignored
+            val arrow = PointerIcon.getSystemIcon(this, PointerIcon.TYPE_ARROW)
+            window.decorView.pointerIcon = arrow
+            webView.pointerIcon = arrow
+        }
         progressBar = findViewById(R.id.progress_bar)
         statusText = findViewById(R.id.status_text)
         btnSettings = findViewById(R.id.btn_settings)
+        batteryIndicatorController = BatteryIndicatorController(
+            context = this,
+            isTvDevice = isFireTvOrTv(),
+            container = findViewById(R.id.ll_battery_indicator),
+            iconView = findViewById(R.id.iv_battery_icon),
+            percentText = findViewById(R.id.tv_battery_percent)
+        )
         loadingContainer = findViewById(R.id.loading_container)
         errorContainer = findViewById(R.id.error_container)
         btnCleanRestart = findViewById(R.id.btn_clean_restart)
@@ -307,7 +328,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun performAppExitOrBackground() {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val runInBackground = prefs.getBoolean(PREF_RUN_IN_BACKGROUND, false)
+        val runInBackground = AutoStartHelper.isRunInBackgroundSupported() &&
+            prefs.getBoolean(PREF_RUN_IN_BACKGROUND, false)
         if (runInBackground) {
             Log.i(TAG, "Run in background enabled - moving task to back on Back press")
             moveTaskToBack(true)
@@ -401,8 +423,46 @@ class MainActivity : AppCompatActivity() {
         if (isFinishing || isDestroyed) return
 
         val dialogView = layoutInflater.inflate(R.layout.dialog_location_disclosure, null)
+        val llButtons = dialogView.findViewById<LinearLayout>(R.id.ll_location_buttons)
         val btnUseLocation = dialogView.findViewById<Button>(R.id.btn_use_location)
         val btnManual = dialogView.findViewById<Button>(R.id.btn_manual_location)
+
+        val dm = resources.displayMetrics
+        val heightDp = dm.heightPixels / dm.density
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val targetWidthPx = minOf(
+            (540 * dm.density).toInt(),
+            (dm.widthPixels * if (isLandscape) 0.90 else 0.94).toInt()
+        )
+        val targetWidthDp = targetWidthPx / dm.density
+        val targetHeightPx = if (heightDp < 540) {
+            (dm.heightPixels * 0.94).toInt()
+        } else {
+            WindowManager.LayoutParams.WRAP_CONTENT
+        }
+
+        // Stack buttons vertically when card width is too narrow for both single-line buttons.
+        val cardInnerDp = targetWidthDp - 80f // FrameLayout 16dp*2 + card 24dp*2
+        val minHorizontalButtonsDp = 280f * resources.configuration.fontScale + 76f
+        if (cardInnerDp < minHorizontalButtonsDp) {
+            llButtons.orientation = LinearLayout.VERTICAL
+            llButtons.removeAllViews()
+            val gapPx = (10 * dm.density).toInt()
+            btnUseLocation.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = gapPx
+            }
+            btnManual.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            btnUseLocation.nextFocusDownId = R.id.btn_manual_location
+            btnManual.nextFocusUpId = R.id.btn_use_location
+            llButtons.addView(btnUseLocation)
+            llButtons.addView(btnManual)
+        }
 
         val builder = AlertDialog.Builder(this, R.style.Theme_HamClock_SettingsDialog)
         builder.setView(dialogView)
@@ -453,6 +513,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         dlg.show()
+        dlg.window?.setLayout(targetWidthPx, targetHeightPx)
         btnUseLocation.post {
             btnUseLocation.requestFocus()
         }
@@ -476,6 +537,44 @@ class MainActivity : AppCompatActivity() {
         }
 
         return bestLocation?.let { Pair(it.latitude, it.longitude) }
+    }
+
+    internal fun refreshDeLocationFromHost(showToast: Boolean = false) {
+        val loc = getHostLocation()
+        if (loc == null || actualRestPort <= 0) {
+            if (showToast) {
+                Toast.makeText(this, R.string.location_unavailable, Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        val (lat, lng) = loc
+        executor.execute {
+            var ok = false
+            try {
+                val urlStr = String.format(
+                    java.util.Locale.US,
+                    "http://127.0.0.1:%d/set_newde?lat=%.6f&lng=%.6f",
+                    actualRestPort,
+                    lat,
+                    lng
+                )
+                val conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
+                    connectTimeout = 2000
+                    readTimeout = 2000
+                }
+                ok = conn.responseCode in 200..299
+                conn.disconnect()
+                Log.i(TAG, "Refreshed DE location via REST (ok=$ok, lat=$lat, lng=$lng)")
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to refresh DE location via REST: ${e.message}")
+            }
+            if (showToast) {
+                mainHandler.post {
+                    val msg = if (ok) R.string.location_updated else R.string.location_unavailable
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
     }
 
 
@@ -1173,6 +1272,11 @@ class MainActivity : AppCompatActivity() {
         return super.onKeyLongPress(keyCode, event)
     }
 
+    override fun onStart() {
+        super.onStart()
+        batteryIndicatorController.start()
+    }
+
     override fun onResume() {
         super.onResume()
         appUpdateHelper.onResume()
@@ -1193,6 +1297,11 @@ class MainActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(dpadCenterLongPressRunnable)
     }
 
+    override fun onStop() {
+        batteryIndicatorController.stop()
+        super.onStop()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         locationDisclosureDialog?.dismiss()
@@ -1202,7 +1311,8 @@ class MainActivity : AppCompatActivity() {
         settingsPanelController = null
         mainHandler.removeCallbacks(dpadCenterLongPressRunnable)
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val runInBackground = prefs.getBoolean(PREF_RUN_IN_BACKGROUND, false)
+        val runInBackground = AutoStartHelper.isRunInBackgroundSupported() &&
+            prefs.getBoolean(PREF_RUN_IN_BACKGROUND, false)
         HamClockNative.setAppControlListener(null)
 
         if (isExplicitExit || !runInBackground) {

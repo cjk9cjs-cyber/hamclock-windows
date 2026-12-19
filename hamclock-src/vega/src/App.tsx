@@ -32,6 +32,7 @@ import {
   BackHandler,
   Keyboard,
   Linking,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -51,7 +52,7 @@ import type {
 import {DEFAULT_BACKEND, DEFAULT_ENGINE_OPTIONS, DEFAULT_MDNS_NAME, HcEngine, ensureEngineStarted} from './engine';
 import type {EngineStatus, VegaSettings} from './engine';
 import {QrCode} from './QrCode';
-import {antennasReady, engineBusy, firstRunVisible, initialState, lanUrls, lifecycleReducer, qrUrlFor} from './lifecycle';
+import {engineBusy, firstRunVisible, initialState, lanUrls, lifecycleReducer, qrUrlFor, restReady} from './lifecycle';
 import type {LanTarget} from './lifecycle';
 import type {AppEvent, AppState, Lifecycle} from './lifecycle';
 import {APPSTORE_URL, CHECK_INTERVAL_MS, FIRST_CHECK_DELAY_MS, SNOOZE_MS, fetchLatestVersion, noticeFor} from './updateCheck';
@@ -441,7 +442,8 @@ function StatusCard({state, metrics: m}: {state: AppState; metrics: TvMetrics}) 
   if (state.lifecycle === 'ERROR' && (s?.lastError || state.webError)) {
     detail = s?.lastError || state.webError || detail;
   } else if (state.lifecycle === 'STOPPED') {
-    detail = 'Press Back for options.';
+    const lastEv = s?.events?.length ? s.events[s.events.length - 1] : '';
+    detail = lastEv ? `Press Back for options. (${lastEv})` : 'Press Back for options.';
   } else if (state.webError) {
     detail = `Retrying: ${state.webError}`;
   }
@@ -463,8 +465,12 @@ function FocusButton(props: {
   selected?: boolean;
   /** Called when the button gets focus (e.g. a choice that applies on highlight). */
   onFocus?: () => void;
+  /** Stretch to fill a row cell (used by the 2x2 QR target grid). */
+  fill?: boolean;
+  /** Slightly smaller padding/font for dense tab grids. */
+  compact?: boolean;
 }) {
-  const {label, onPress, metrics: m, preferred, tone = 'default', selected, onFocus} = props;
+  const {label, onPress, metrics: m, preferred, tone = 'default', selected, onFocus, fill, compact} = props;
   const [focused, setFocused] = useState(false);
   return (
     <TouchableOpacity
@@ -478,12 +484,18 @@ function FocusButton(props: {
       activeOpacity={0.85}
       style={[
         styles.button,
-        {paddingVertical: 20 * m.dp, paddingHorizontal: 32 * m.dp, borderRadius: 14 * m.dp, marginTop: 16 * m.dp},
+        {
+          paddingVertical: (compact ? 14 : 20) * m.dp,
+          paddingHorizontal: (compact ? 16 : 32) * m.dp,
+          borderRadius: 14 * m.dp,
+          marginTop: 16 * m.dp,
+        },
+        fill && styles.buttonFill,
         selected && styles.buttonSelected,
         focused && (tone === 'danger' ? styles.buttonFocusedDanger : styles.buttonFocused),
         focused && {transform: [{scale: 1.04}]},
       ]}>
-      <Text style={[styles.buttonText, {fontSize: 30 * m.dp}, focused && styles.buttonTextFocused]}>
+      <Text style={[styles.buttonText, {fontSize: (compact ? 26 : 30) * m.dp}, focused && styles.buttonTextFocused]}>
         {label}
       </Text>
     </TouchableOpacity>
@@ -673,10 +685,28 @@ function EngineNotice({state, metrics: m}: {state: AppState; metrics: TvMetrics}
   );
 }
 
+const LAN_TARGETS: {
+  id: LanTarget;
+  label: string;
+  hint: string;
+  waitingName: string;
+}[] = [
+  {id: 'live', label: 'Live clock', hint: 'Scan, or open on a phone or computer:', waitingName: 'The live clock'},
+  {id: 'antennas', label: 'Antennas', hint: 'Antenna configuration page:', waitingName: 'The antenna page'},
+  {id: 'adif', label: 'ADIF log', hint: 'ADIF log upload page:', waitingName: 'The ADIF log page'},
+  {id: 'parks', label: 'POTA parks', hint: 'POTA hunted parks upload page:', waitingName: 'The POTA parks page'},
+];
+
+const LAN_TARGET_ROWS: [typeof LAN_TARGETS, typeof LAN_TARGETS] = [
+  LAN_TARGETS.slice(0, 2),
+  LAN_TARGETS.slice(2, 4),
+];
+
 /**
  * Where to browse from another device (LAN access on), or what LAN access does (off). With LAN on,
- * two choices switch the address and QR code between the live clock and the antenna configuration
- * page, as the Android app's settings tabs do; moving the highlight onto a choice switches. The choice resets to the clock when the panel opens.
+ * four choices switch the address and QR code between the live clock and the REST web pages
+ * (antennas, ADIF log, POTA parks), as the Android app's settings tabs do; moving the highlight
+ * onto a choice switches. The choice resets to the clock when the panel opens.
  */
 function LanInfo({state, metrics: m}: {state: AppState; metrics: TvMetrics}) {
   const [target, setTarget] = useState<LanTarget>('live');
@@ -696,36 +726,38 @@ function LanInfo({state, metrics: m}: {state: AppState; metrics: TvMetrics}) {
       </View>
     );
   }
-  const antennas = target === 'antennas';
-  const waiting = antennas && !antennasReady(s);
+  const active = LAN_TARGETS.find(t => t.id === target) ?? LAN_TARGETS[0];
+  const waiting = target !== 'live' && !restReady(s);
   const {mdnsUrl, ipUrls} = lanUrls(s, target);
   return (
     <View style={[styles.lanBox, styles.lanBoxCol, {padding: 24 * m.dp, borderRadius: 18 * m.dp}]}>
-      <View style={[styles.stepRow, {columnGap: 16 * m.dp, marginTop: -16 * m.dp}]}>
-        {/* The choice applies on highlight; OK isn't needed. */}
-        <FocusButton
-          metrics={m}
-          label="Live clock"
-          selected={!antennas}
-          onFocus={() => setTarget('live')}
-          onPress={() => setTarget('live')}
-        />
-        <FocusButton
-          metrics={m}
-          label="Antennas"
-          selected={antennas}
-          onFocus={() => setTarget('antennas')}
-          onPress={() => setTarget('antennas')}
-        />
+      <View style={[styles.lanTabGrid, {marginTop: -16 * m.dp}]}>
+        {LAN_TARGET_ROWS.map((row, ri) => (
+          <View key={ri} style={[styles.stepRow, {columnGap: 16 * m.dp}]}>
+            {/* The choice applies on highlight; OK isn't needed. */}
+            {row.map(item => (
+              <FocusButton
+                key={item.id}
+                metrics={m}
+                label={item.label}
+                selected={target === item.id}
+                fill
+                compact
+                onFocus={() => setTarget(item.id)}
+                onPress={() => setTarget(item.id)}
+              />
+            ))}
+          </View>
+        ))}
       </View>
       <Text style={[styles.panelMeta, {fontSize: 24 * m.dp, marginTop: 16 * m.dp}]}>
-        {antennas ? 'Antenna configuration page:' : 'Scan, or open on a phone or computer:'}
+        {active.hint}
       </Text>
       {waiting ? (
         <Text style={[styles.lanNoAddr, styles.textCenter, {fontSize: 24 * m.dp, marginTop: 18 * m.dp}]}>
           {s.restPort > 0
-            ? 'The antenna page opens once HamClock’s Setup is done.'
-            : 'The antenna page is off: its ports are in use by other apps.'}
+            ? `${active.waitingName} opens once HamClock’s Setup is done.`
+            : `${active.waitingName} is off: its ports are in use by other apps.`}
         </Text>
       ) : (
         <View style={{marginTop: 16 * m.dp}}>
@@ -803,7 +835,21 @@ function PanelMain(props: {
           <Text style={[styles.lanNoAddr, {fontSize: 22 * m.dp, marginTop: 8 * m.dp}]}>{s.portNotice}</Text>
         )}
         <View style={{height: 20 * m.dp}} />
-        <FocusButton metrics={m} label="Resume HamClock" onPress={() => dispatch({type: 'CLOSE_SETTINGS'})} preferred />
+        <FocusButton
+          metrics={m}
+          label="Resume HamClock"
+          onPress={() => {
+            if (s && (s.state === 'stopped' || s.state === 'exited' || s.state === 'error')) {
+              try {
+                HcEngine.start(DEFAULT_ENGINE_OPTIONS);
+              } catch (err) {
+                dispatch({type: 'ENGINE_ERROR', message: String(err)});
+              }
+            }
+            dispatch({type: 'CLOSE_SETTINGS'});
+          }}
+          preferred
+        />
         <FocusButton
           metrics={m}
           label={lan ? 'LAN access: On' : 'LAN access: Off'}
@@ -980,6 +1026,12 @@ const OVERSCAN_CHOICES: {pct: VegaSettings['overscan']; label: string}[] = [
   {pct: 5, label: 'Large (5%)'},
 ];
 
+const RESOLUTION_CHOICES: {res: VegaSettings['resolution']; label: string}[] = [
+  {res: '1600x960', label: '1600x960'},
+  {res: '2400x1440', label: '2400x1440 (Default)'},
+  {res: '3200x1920', label: '3200x1920 (4K)'},
+];
+
 function PanelSettings(props: {
   state: AppState;
   settings: VegaSettings | null;
@@ -994,6 +1046,7 @@ function PanelSettings(props: {
   const backend = settings?.backend ?? DEFAULT_BACKEND;
   const overscan = settings?.overscan ?? 0;
   const updateCheck = settings?.updateCheck ?? true;
+  const resolution = settings?.resolution ?? '2400x1440';
   const announced = s?.mdnsState === 'announced' ? s.mdnsHost : '';
   let nameHelp = `Other devices can open http://${name}.local:${s?.liveRwPort ?? 8081}/live.html.`;
   if (!s?.lanAccess) nameHelp = 'Used while LAN access is on.';
@@ -1001,7 +1054,10 @@ function PanelSettings(props: {
   else if (s?.mdnsState === 'probing') nameHelp = `Checking that ${name}.local is free…`;
 
   return (
-    <View>
+    <ScrollView
+      style={{flex: 1, marginHorizontal: -12 * m.dp}}
+      contentContainerStyle={{paddingHorizontal: 12 * m.dp}}
+      showsVerticalScrollIndicator={false}>
       <Text style={[styles.panelTitle, {fontSize: 44 * m.dp}]}>Settings</Text>
       <Text style={[styles.panelMeta, {fontSize: 24 * m.dp, marginTop: 8 * m.dp}]}>
         Saved on this TV. Press Back to return.
@@ -1024,6 +1080,24 @@ function PanelSettings(props: {
         metrics={m}
         onSave={t => update({backend: t})}
       />
+
+      <View style={{marginTop: 26 * m.dp}}>
+        <Text style={[styles.sectionTitle, {fontSize: 28 * m.dp}]}>Display resolution</Text>
+        <View style={[styles.stepRow, {columnGap: 16 * m.dp}]}>
+          {RESOLUTION_CHOICES.map(c => (
+            <FocusButton
+              key={c.res}
+              metrics={m}
+              label={c.label}
+              selected={resolution === c.res}
+              onPress={() => update({resolution: c.res})}
+            />
+          ))}
+        </View>
+        <Text style={[styles.panelMeta, {fontSize: 22 * m.dp, marginTop: 8 * m.dp}]}>
+          Higher resolutions are sharper on 4K TVs but use more CPU and memory. HamClock restarts when you leave this page.
+        </Text>
+      </View>
 
       <View style={{marginTop: 26 * m.dp}}>
         <Text style={[styles.sectionTitle, {fontSize: 28 * m.dp}]}>Screen safe margin (Overscan)</Text>
@@ -1062,7 +1136,7 @@ function PanelSettings(props: {
           preferred={!fieldCtx?.lastEdited}
         />
       </View>
-    </View>
+    </ScrollView>
   );
 }
 
@@ -1546,6 +1620,7 @@ const styles = StyleSheet.create({
   panelMeta: {color: C.muted},
   lanBox: {backgroundColor: 'rgba(255, 181, 71, 0.08)', borderWidth: 1, borderColor: 'rgba(255, 181, 71, 0.35)'},
   lanBoxCol: {alignItems: 'center'},
+  lanTabGrid: {alignSelf: 'stretch'},
   lanBoxOff: {backgroundColor: 'rgba(255,255,255,0.04)', borderWidth: 1, borderColor: C.border},
   lanUrl: {color: C.accent, fontWeight: '700'},
   lanUrlAlt: {color: C.text, fontWeight: '600'},
@@ -1582,6 +1657,7 @@ const styles = StyleSheet.create({
   updateButtons: {flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center'},
 
   button: {backgroundColor: 'rgba(255,255,255,0.06)', borderWidth: 2, borderColor: 'transparent'},
+  buttonFill: {flex: 1, alignItems: 'center'},
   buttonSelected: {borderColor: C.accent},
   buttonFocused: {backgroundColor: C.accent, borderColor: '#fff'},
   buttonFocusedDanger: {backgroundColor: C.danger, borderColor: '#fff'},

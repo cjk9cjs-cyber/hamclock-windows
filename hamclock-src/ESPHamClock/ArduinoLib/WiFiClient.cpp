@@ -3,8 +3,101 @@
 
 #include <signal.h>
 
+#include <chrono>
+#include <condition_variable>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+
 #include "IPAddress.h"
 #include "WiFiClient.h"
+
+/* DNS lookups that can't freeze the caller.
+ * getaddrinfo() has no timeout: with the resolver unreachable it can block for many seconds, and most
+ * callers run on the main thread. So each lookup runs on its own detached thread and the caller waits
+ * at most DNS_WAIT_MS. If it is slow or fails, use the last address that worked for that host, so a DNS
+ * hiccup alone doesn't break connections; after that, callers don't wait again until a lookup succeeds.
+ */
+#define DNS_WAIT_MS 2000
+
+struct DNSLookup {
+    bool done = false;
+    int err = 0;
+    struct sockaddr_in sa;
+};
+struct DNSState {
+    std::mutex lock;
+    std::condition_variable cv;
+    std::map<std::string, struct sockaddr_in> good;                     // last good address per host
+    std::map<std::string, std::shared_ptr<DNSLookup>> pending;          // lookups still running
+    std::map<std::string, bool> failing;                                // last lookup failed or was slow
+    std::map<std::string, bool> unreachable;                            // last connect to host failed
+};
+static DNSState &dns = *new DNSState;           // never freed: lookup threads may outlast exit()
+
+static void dnsLookupThread (std::string host, std::shared_ptr<DNSLookup> lu)
+{
+    struct addrinfo hints, *aip = NULL;
+    memset (&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    int err = ::getaddrinfo (host.c_str(), NULL, &hints, &aip);
+
+    std::lock_guard<std::mutex> g (dns.lock);
+    lu->err = err;
+    if (!err) {
+        memcpy (&lu->sa, aip->ai_addr, sizeof(lu->sa));
+        dns.good[host] = lu->sa;
+        freeaddrinfo (aip);
+    }
+    dns.failing[host] = err != 0;
+    lu->done = true;
+    dns.pending.erase (host);
+    dns.cv.notify_all();
+}
+
+bool resolveIPv4 (const char *host, int port, struct sockaddr_in *sa)
+{
+    std::string h (host);
+    std::unique_lock<std::mutex> lk (dns.lock);
+    auto good = dns.good.find (h);
+    std::shared_ptr<DNSLookup> lu;
+
+    // start a lookup unless one is still running
+    auto p = dns.pending.find (h);
+    if (p != dns.pending.end()) {
+        lu = p->second;
+    } else {
+        lu = std::make_shared<DNSLookup>();
+        dns.pending[h] = lu;
+        std::thread (dnsLookupThread, h, lu).detach();
+    }
+
+    // wait for it unless DNS is already known to be failing and we have a fallback
+    if (good == dns.good.end() || !dns.failing[h]) {
+        if (!dns.cv.wait_for (lk, std::chrono::milliseconds(DNS_WAIT_MS), [&]{ return lu->done; }))
+            dns.failing[h] = true;
+    }
+
+    if (lu->done && !lu->err) {
+        *sa = lu->sa;
+    } else if ((good = dns.good.find (h)) != dns.good.end()) {
+        if (lu->done)
+            printf ("DNS: %s: %s, using last good address\n", host, gai_strerror(lu->err));
+        else
+            printf ("DNS: %s: lookup slow, using last good address\n", host);
+        *sa = good->second;
+    } else {
+        if (lu->done)
+            printf ("DNS: %s: %s\n", host, gai_strerror(lu->err));
+        else
+            printf ("DNS: %s: lookup timed out\n", host);
+        return (false);
+    }
+    sa->sin_port = htons (port);
+    return (true);
+}
 
 // default constructor
 WiFiClient::WiFiClient()
@@ -28,6 +121,7 @@ WiFiClient::WiFiClient(int fd)
     socket = fd;
     n_peek = 0;
     next_peek = 0;
+    read_pending_ms = get_timeout_ms();
     m_isPipe = false;
     m_pipe = nullptr;
 }
@@ -106,52 +200,34 @@ int WiFiClient::tout (int to_ms, int fd)
     return (-1);
 }
 
-/* Add this new method to WiFiClient (e.g. in the .cpp file) */
-/* Call it instead of connect() when you want to run curl via a pipe */
-#if defined(_IS_ANDROID)
-extern "C" bool android_connect_http(const char *cmd, int *read_fd);
-#elif defined(_IS_VEGA)
-// Vega apps can't run subprocesses; the app fetches the URL and writes the body to read_fd
-// (vega/hcengine/kepler/engine/HttpFetch.cpp).
-extern "C" bool vega_connect_http(const char *cmd, int *read_fd);
-#endif
-
 bool WiFiClient::connectCommand(const char* command)
 {
+#if defined(_IS_WASM)
+    return (wasmConnectCommand (command));
+#endif
     /* clean up any previous pipe */
     if (m_pipe) {
         pclose(m_pipe);
         m_pipe = nullptr;
-    }
-#if defined(_IS_ANDROID) || defined(_IS_VEGA)
-    if (m_isPipe && socket >= 0) {
+        socket = -1;
+    } else if (m_isPipe && socket >= 0) {
         close(socket);
         socket = -1;
     }
-#endif
     m_isPipe = false;
 
-#if defined(_IS_ANDROID)
-    int rfd = -1;
-    if (android_connect_http(command, &rfd)) {
-        socket = rfd;
-        m_isPipe = true;
-        n_peek = 0;
-        next_peek = 0;
-        return true;
+    if (hamclock_connect_http_hook) {
+        int rfd = -1;
+        if (hamclock_connect_http_hook(command, &rfd)) {
+            socket = rfd;
+            m_isPipe = true;
+            n_peek = 0;
+            next_peek = 0;
+            return true;
+        }
+        return false;
     }
-    return false;
-#elif defined(_IS_VEGA)
-    int rfd = -1;
-    if (vega_connect_http(command, &rfd)) {
-        socket = rfd;
-        m_isPipe = true;
-        n_peek = 0;
-        next_peek = 0;
-        return true;
-    }
-    return false;
-#else
+
     m_pipe = popen(command, "r");
     if (!m_pipe) {
         return false;
@@ -169,41 +245,54 @@ bool WiFiClient::connectCommand(const char* command)
     next_peek = 0;
 
     return true;
-#endif
 }
+/* return whether the most recent connect() to host, from any thread, failed.
+ */
+bool hostUnreachable (const char *host)
+{
+    std::lock_guard<std::mutex> g (dns.lock);
+    auto u = dns.unreachable.find (host);
+    return (u != dns.unreachable.end() && u->second);
+}
+
+static void noteReachable (const char *host, bool ok)
+{
+    std::lock_guard<std::mutex> g (dns.lock);
+    dns.unreachable[host] = !ok;
+}
+
 bool WiFiClient::connect(const char *host, int port)
 {
-    struct addrinfo hints, *aip;
-    char port_str[16];
+    bool ok = connectHost (host, port);
+    noteReachable (host, ok);
+    return (ok);
+}
+
+bool WiFiClient::connectHost(const char *host, int port)
+{
+    struct sockaddr_in sa;
     int sockfd;
     /* connect is not a command pipe so clear pipe information */
     m_isPipe = false;
     m_pipe = nullptr;
-    /* lookup host address.
-     * N.B. must call freeaddrinfo(aip) after successful call before returning
-     */
-    memset (&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    snprintf (port_str, sizeof(port_str), "%d", port);
-    int error = ::getaddrinfo (host, port_str, &hints, &aip);
-    if (error) {
-        printf ("WiFiCl: getaddrinfo(%s:%d): %s\n", host, port, gai_strerror(error));
+
+#if defined(_IS_WASM)
+    return (wasmConnectHost (host, port));
+#endif
+    /* lookup host address */
+    if (!resolveIPv4 (host, port, &sa))
         return (false);
-    }
 
     /* create socket */
-    sockfd = ::socket (aip->ai_family, aip->ai_socktype, aip->ai_protocol);
+    sockfd = ::socket (AF_INET, SOCK_STREAM, 0);
     if (sockfd < 0) {
-        freeaddrinfo (aip);
         printf ("WiFiCl: socket(%s:%d): %s\n", host, port, strerror(errno));
         return (false);
     }
 
     /* connect */
-    if (connect_to (sockfd, aip->ai_addr, aip->ai_addrlen, 8000) < 0) {
+    if (connect_to (sockfd, (struct sockaddr *)&sa, sizeof(sa), 8000) < 0) {
         printf ("WiFiCl: connect(%s:%d): %s\n", host, port, strerror(errno));
-        freeaddrinfo (aip);
         close (sockfd);
         return (false);
     }
@@ -214,7 +303,6 @@ bool WiFiClient::connect(const char *host, int port)
     /* ok start fresh */
     if (debugLevel (DEBUG_NET, 1))
         printf ("WiFiCl: new %s:%d fd %d\n", host, port, sockfd);
-    freeaddrinfo (aip);
 
     // init much like constructors
     socket = sockfd;
@@ -234,6 +322,9 @@ bool WiFiClient::connect(IPAddress ip, int port)
 void WiFiClient::setNoDelay(bool on)
 {
     // control Nagle algorithm
+#if defined(_IS_WASM)
+    if (m_impl) return;
+#endif
     socklen_t flag = on;
     if (setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, (void *) &flag, sizeof(flag)) < 0)
         printf ("WiFiCl: TCP_NODELAY(%d): %s\n", on, strerror(errno));     // not fatal
@@ -241,17 +332,19 @@ void WiFiClient::setNoDelay(bool on)
 
 void WiFiClient::stop()
 {
+#if defined(_IS_WASM)
+    if (wasmStop())
+        return;
+#endif
     if (m_isPipe) {
         if (m_pipe != nullptr) {
             pclose(m_pipe);
             m_pipe = nullptr;
-        }
-#if defined(_IS_ANDROID) || defined(_IS_VEGA)
-        if (socket >= 0) {
+            socket = -1;
+        } else if (socket >= 0) {
             close(socket);
             socket = -1;
         }
-#endif
         m_isPipe = false;
     } else if (socket >= 0) {
               if (debugLevel (DEBUG_NET, 1))
@@ -278,16 +371,19 @@ bool WiFiClient::pending(int ms)
 {
     struct timeval tv;
     fd_set rset;
-    FD_ZERO (&rset);
-    FD_SET (socket, &rset);
-    tv.tv_sec = ms/1000;
-    tv.tv_usec = (ms-1000*tv.tv_sec)*1000;
-    int s = select (socket+1, &rset, NULL, NULL, &tv);
+    int s;
+    do {
+        FD_ZERO (&rset);
+        FD_SET (socket, &rset);
+        tv.tv_sec = ms/1000;
+        tv.tv_usec = (ms-1000*tv.tv_sec)*1000;
+        s = select (socket+1, &rset, NULL, NULL, &tv);
+    } while (s < 0 && errno == EINTR);
     if (s < 0) {
         printf ("WiFiCl: fd %d select(%d ms): %s\n", socket, ms, strerror(errno));
-    stop();
-    return (false);
-}
+        stop();
+        return (false);
+    }
 
     bool more = s > 0;
 
@@ -309,6 +405,12 @@ int WiFiClient::available (int pending_ms)
     // simple if unread bytes already available
     if (next_peek < n_peek)
         return (1);
+
+#if defined(_IS_WASM)
+    int w_avail = 0;
+    if (wasmAvailable (pending_ms, &w_avail))
+        return (w_avail);
+#endif
 
     // wait as instructed
     if (!pending(pending_ms))
@@ -380,6 +482,12 @@ int WiFiClient::write (const uint8_t *buf, int n)
     // can't if closed
     if (socket < 0)
         return (0);
+
+#if defined(_IS_WASM)
+    int w_written = 0;
+    if (wasmWrite (buf, n, &w_written))
+        return (w_written);
+#endif
 
     int nw = 0;
     for (int ntot = 0; ntot < n; ntot += nw) {
@@ -512,6 +620,10 @@ void WiFiClient::println (uint32_t i)
 
 IPAddress WiFiClient::remoteIP()
 {
+#if defined(_IS_WASM)
+    if (m_impl)
+        return (IPAddress(0,0,0,0));
+#endif
     struct sockaddr_in sa;
     socklen_t len = sizeof(sa);
 

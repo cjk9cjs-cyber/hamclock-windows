@@ -81,7 +81,10 @@ bool newVersionIsAvailable (char *new_ver, uint16_t new_verl)
             httpHCGET (v_client, backend_host, v_page);
 
 
-            if (!httpSkipHeader (v_client)) {
+            // only the main thread may update remote_addr
+            bool hdr_ok = onBGThread() ? httpSkipHeader (v_client, (int *)NULL, NULL, NULL, 0)
+                                       : httpSkipHeader (v_client);
+            if (!hdr_ok) {
                 Serial.println ("Version query header is short");
                 goto out;
             }
@@ -133,6 +136,23 @@ out:
     return (found_newer);
 }
 
+/* background version check: write the name of a newer version to fn_path, else empty.
+ * N.B. runs on the background thread so it must not draw.
+ */
+bool bgVersionCheck (const char *fn_path, const char *url, int min_size, int to_ms)
+{
+    (void) url;
+    (void) min_size;
+    (void) to_ms;
+
+    char ver[20];
+    if (!newVersionIsAvailable (ver, sizeof(ver)))
+        ver[0] = '\0';
+    ver[sizeof(ver)-1] = '\0';
+    return (bgWriteFile (fn_path, ver));
+}
+
+#if !defined(NO_UPGRADE)
 /* check if a beta version exists by spoofing next version in the User-Agent.
  * return whether a beta exists, and if so copy its name to beta_ver.
  */
@@ -194,6 +214,7 @@ out:
     hc_version = orig_version; // restore
     return found_beta;
 }
+#endif // !NO_UPGRADE
 
 /* fetch release notes for the version corresponding to the spoofed UA version (or normal version if spoof_ua_ver is NULL)
  */
@@ -298,7 +319,11 @@ bool askOTAupdate(char *new_ver, bool show_pending, bool def_yes)
     if (show_pending)
         snprintf (line, sizeof(line), "New version %s is available. Update now?  ... ", new_ver);
     else
+#if defined(NO_UPGRADE)
+        snprintf (line, sizeof(line), "Version %s release notes ... ", hc_version);
+#else
         snprintf (line, sizeof(line), "You're up to date with the following changes ... ");
+#endif
     tft.print (line);
 
     // get cursor location for count down
@@ -319,8 +344,9 @@ bool askOTAupdate(char *new_ver, bool show_pending, bool def_yes)
     }
 
     // Check if beta version exists
-    char beta_ver[32];
+#if !defined(NO_UPGRADE)
     bool beta_exists = false;
+    char beta_ver[32];
     SBox beta_b = {650, C_Y, 100, YNBOX_H};
     if (!show_pending && strchr(hc_version, 'b') == NULL) {
         beta_exists = getBetaVersion (beta_ver, sizeof(beta_ver));
@@ -328,6 +354,7 @@ bool askOTAupdate(char *new_ver, bool show_pending, bool def_yes)
             drawStringInBox ("Beta", beta_b, false, RA8875_WHITE);
         }
     }
+#endif // !NO_UPGRADE
 
     // prep for potentially long wait
     closeGimbal();
@@ -401,6 +428,7 @@ bool askOTAupdate(char *new_ver, bool show_pending, bool def_yes)
 
                 case CHAR_NONE:
                     // click?
+#if !defined(NO_UPGRADE)
                     if (!show_pending && beta_exists && inBox (ui.tap, beta_b)) {
                         // Switch to beta upgrade flow!
                         show_pending = true;
@@ -434,6 +462,7 @@ bool askOTAupdate(char *new_ver, bool show_pending, bool def_yes)
                         sb.init (max_lines, n_lines, sb_b);
                         break;
                     }
+#endif // !NO_UPGRADE
                     if (show_pending && inBox (ui.tap, yes_b)) {
                         drawStringInBox ("Yes", yes_b, true, RA8875_WHITE);
                         drawStringInBox ("No", no_b, false, RA8875_WHITE);

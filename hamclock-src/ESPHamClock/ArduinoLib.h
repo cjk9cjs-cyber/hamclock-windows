@@ -18,9 +18,20 @@
   #define _IS_UNIX
 #endif
 
+// iOS and iPadOS (iPhone, iPad): HamClock runs on a thread inside the app, see ../ios/.
+// _IS_APPLE means macOS only: its IOKit, airport and SMC code is not available on iOS.
+#if defined(__APPLE__)
+  #include <TargetConditionals.h>
+  #if TARGET_OS_IPHONE && !defined(_IS_IOS)
+    #define _IS_IOS
+  #endif
+#endif
+
 #if defined(__ANDROID__)
   #define _IS_ANDROID
-#elif defined(__linux__)
+#elif defined(__EMSCRIPTEN__)
+  #define _IS_WASM
+#elif defined(__linux__) && !defined(_IS_IOS)
   #define _IS_LINUX
 #endif
 
@@ -33,7 +44,7 @@
 #endif
 
 
-#if defined (__APPLE__)
+#if defined (__APPLE__) && !defined(_IS_IOS)
     #define _IS_APPLE
     #if defined(__aarch64__) || defined(__arm64__)
         #define _IS_APPLE_M
@@ -93,6 +104,80 @@
         #include <sys/mman.h>
         #include <sys/file.h>
     #endif
+  #endif
+#endif
+
+// canonical platform identifier string
+#if defined(_IS_ESP8266)
+  #define HC_PLATFORM_NAME "ESPHamClock"
+#elif defined(_IS_VEGA)
+  #define HC_PLATFORM_NAME "HamClock-vega"
+#elif defined(_IS_ANDROID)
+  #define HC_PLATFORM_NAME "HamClock-android"
+#elif defined(_IS_WASM)
+  #define HC_PLATFORM_NAME "HamClock-wasm"
+#elif defined(_IS_IOS)
+  #define HC_PLATFORM_NAME "HamClock-ios"
+#elif defined(_IS_LINUX_ARMBIAN)
+  #define HC_PLATFORM_NAME "HamClock-armbian"
+#elif defined(_IS_LINUX_RPI)
+  #define HC_PLATFORM_NAME "HamClock-rpi"
+#elif defined(_IS_LINUX)
+  #define HC_PLATFORM_NAME "HamClock-linux"
+#elif defined(_IS_APPLE)
+  #define HC_PLATFORM_NAME "HamClock-apple"
+#elif defined(_IS_FREEBSD)
+  #define HC_PLATFORM_NAME "HamClock-FreeBSD"
+#elif defined(_IS_NETBSD)
+  #define HC_PLATFORM_NAME "HamClock-NetBSD"
+#else
+  #define HC_PLATFORM_NAME "HamClock-UNIX"
+#endif
+
+// default capability flags per platform
+#if defined(_IS_WASM)
+  #ifndef NO_UPGRADE
+    #define NO_UPGRADE
+  #endif
+  #ifndef NO_SYSTEM_CONTROLS
+    #define NO_SYSTEM_CONTROLS
+  #endif
+  #ifndef NO_HAMCLOCK_CONTROLS
+    #define NO_HAMCLOCK_CONTROLS
+  #endif
+  #ifndef NO_NTP
+    #define NO_NTP
+  #endif
+  #ifndef OPEN_URL_VIA_LIVEWEB
+    #define OPEN_URL_VIA_LIVEWEB
+  #endif
+  #ifndef VIRTUAL_MAC
+    #define VIRTUAL_MAC
+  #endif
+#elif defined(_IS_ANDROID) || defined(_IS_VEGA)
+  #ifndef NO_UPGRADE
+    #define NO_UPGRADE
+  #endif
+  #ifndef NO_SYSTEM_CONTROLS
+    #define NO_SYSTEM_CONTROLS
+  #endif
+  #if defined(_IS_ANDROID) && !defined(NO_MAIN)
+    #define NO_MAIN
+  #endif
+#elif defined(_IS_IOS)
+  // apps may not replace their own code or control the device; HamClock's Restart and Exit
+  // stay, and the app handles them (ios/HamClock/Engine/HamClockEngine.cpp)
+  #ifndef NO_UPGRADE
+    #define NO_UPGRADE
+  #endif
+  #ifndef NO_SYSTEM_CONTROLS
+    #define NO_SYSTEM_CONTROLS
+  #endif
+  #ifndef NO_MAIN
+    #define NO_MAIN
+  #endif
+  #ifndef VIRTUAL_MAC
+    #define VIRTUAL_MAC
   #endif
 #endif
 
@@ -201,12 +286,6 @@ extern const char *hc_version;
 extern bool version_https;
 extern std::string our_dir;
 extern void doExit(void);
-#if defined(_IS_ANDROID)
-extern "C" void android_request_restart(bool minus_K);
-extern "C" void android_request_exit(void);
-extern "C" void android_open_url(const char *url);
-extern "C" bool android_get_clipboard(char *buf, size_t buf_len);
-#endif
 extern bool testPassword (const char *category, const char *candidate_pw);
 extern const char *pw_file;
 extern bool NVReadX11Geom (int &x, int &y, int &w, int &h);

@@ -40,9 +40,16 @@ class SettingsPanelController(private val activity: MainActivity) {
         SETTINGS
     }
 
-    enum class EndpointTab {
-        LIVE,
-        ANTENNAS
+    enum class EndpointTab(
+        val path: String,
+        val usesRestPort: Boolean,
+        val guidanceRes: Int,
+        val portConflictRes: Int? = null
+    ) {
+        LIVE("live.html", false, R.string.lan_scan_guidance),
+        ANTENNAS("antennas.html", true, R.string.antenna_page_guidance, R.string.antenna_page_ports_conflict),
+        ADIF("adif.html", true, R.string.adif_page_guidance, R.string.adif_page_ports_conflict),
+        PARKS("parks.html", true, R.string.parks_page_guidance, R.string.parks_page_ports_conflict)
     }
 
     companion object {
@@ -56,6 +63,7 @@ class SettingsPanelController(private val activity: MainActivity) {
         const val PREF_RUN_IN_BACKGROUND = "run_in_background"
         const val PREF_AUTO_UPDATE = "auto_update_enabled"
         const val PREF_TV_OVERSCAN = "tv_overscan"
+        const val PREF_RESOLUTION = "resolution"
     }
 
     private val prefs: SharedPreferences = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -74,6 +82,8 @@ class SettingsPanelController(private val activity: MainActivity) {
         private set
 
     private var initialBackendHost: String = ""
+    private var initialResolution: String = HamClockNative.DEFAULT_RESOLUTION
+    private var selectedResolution: String = HamClockNative.DEFAULT_RESOLUTION
     private var lanAccessEnabled: Boolean = false
     private var selectedOverscan: Int = 0
     private var autoDismissRunnable: Runnable? = null
@@ -115,6 +125,8 @@ class SettingsPanelController(private val activity: MainActivity) {
         val llLanOnContainer = dialogView.findViewById<LinearLayout>(R.id.ll_lan_on_container)
         val btnTabLive = dialogView.findViewById<Button>(R.id.btn_tab_live)
         val btnTabAntennas = dialogView.findViewById<Button>(R.id.btn_tab_antennas)
+        val btnTabAdif = dialogView.findViewById<Button>(R.id.btn_tab_adif)
+        val btnTabParks = dialogView.findViewById<Button>(R.id.btn_tab_parks)
         val tvLanTargetHint = dialogView.findViewById<TextView>(R.id.tv_lan_target_hint)
         val ivLocalAccessQr = dialogView.findViewById<ImageView>(R.id.iv_local_access_qr)
         val tvLocalUrlValue = dialogView.findViewById<TextView>(R.id.tv_local_url_value)
@@ -126,6 +138,9 @@ class SettingsPanelController(private val activity: MainActivity) {
         val etMdnsName = dialogView.findViewById<EditText>(R.id.et_mdns_name)
         val tvMdnsNameHelp = dialogView.findViewById<TextView>(R.id.tv_mdns_name_help)
         val etBackendHost = dialogView.findViewById<EditText>(R.id.et_backend_host)
+        val btnRes1600 = dialogView.findViewById<Button>(R.id.btn_res_1600)
+        val btnRes2400 = dialogView.findViewById<Button>(R.id.btn_res_2400)
+        val btnRes3200 = dialogView.findViewById<Button>(R.id.btn_res_3200)
         val llTvOverscan = dialogView.findViewById<LinearLayout>(R.id.ll_tv_overscan)
         val btnOverscan0 = dialogView.findViewById<Button>(R.id.btn_overscan_0)
         val btnOverscan3 = dialogView.findViewById<Button>(R.id.btn_overscan_3)
@@ -135,6 +150,7 @@ class SettingsPanelController(private val activity: MainActivity) {
         val llAutostartHelper = dialogView.findViewById<LinearLayout>(R.id.ll_autostart_helper)
         val tvAutostartNotice = dialogView.findViewById<TextView>(R.id.tv_autostart_notice)
         val btnOpenAutostart = dialogView.findViewById<Button>(R.id.btn_open_autostart)
+        val llRunInBackgroundSection = dialogView.findViewById<LinearLayout>(R.id.ll_run_in_background_section)
         val cbRunInBackground = dialogView.findViewById<CheckBox>(R.id.cb_run_in_background)
         val btnUpdateOn = dialogView.findViewById<Button>(R.id.btn_update_on)
         val btnUpdateOff = dialogView.findViewById<Button>(R.id.btn_update_off)
@@ -150,6 +166,8 @@ class SettingsPanelController(private val activity: MainActivity) {
         // Load preferences
         val defaultBackend = activity.getString(R.string.backend_default)
         initialBackendHost = prefs.getString(PREF_BACKEND_HOST, defaultBackend) ?: defaultBackend
+        initialResolution = HamClockNative.normalizeResolution(prefs.getString(PREF_RESOLUTION, HamClockNative.DEFAULT_RESOLUTION))
+        selectedResolution = initialResolution
         lanAccessEnabled = if (startOnTvSetup) true else prefs.getBoolean(PREF_ALLOW_EXTERNAL, false)
         val currentMdnsName = prefs.getString(PREF_MDNS_NAME, "") ?: ""
         selectedOverscan = prefs.getInt(PREF_TV_OVERSCAN, 0)
@@ -181,15 +199,16 @@ class SettingsPanelController(private val activity: MainActivity) {
             return "$baseName.local"
         }
 
+        fun getEndpointPort(tab: EndpointTab): Int {
+            return if (tab.usesRestPort) activity.actualRestPort else activity.actualRwPort
+        }
+
         fun getEndpointTargetUrl(tab: EndpointTab): String {
             val ip = activity.getDeviceIpAddress()
             val host = if (!ip.isNullOrEmpty()) ip else resolvedMdnsHost()
-            return if (tab == EndpointTab.LIVE) {
-                "http://$host:${activity.actualRwPort}/live.html"
-            } else {
-                val port = if (activity.actualRestPort > 0) activity.actualRestPort else 8080
-                "http://$host:$port/antennas.html"
-            }
+            val rawPort = getEndpointPort(tab)
+            val port = if (rawPort > 0) rawPort else 8080
+            return "http://$host:$port/${tab.path}"
         }
 
         fun updateMdnsHelpText() {
@@ -230,9 +249,48 @@ class SettingsPanelController(private val activity: MainActivity) {
             }
         }
 
+        fun updateDynamicPage1Focus() {
+            val isLandscape = activity.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+            val copyVisible = btnCopyLocalUrl.visibility == View.VISIBLE
+
+            if (isLandscape) {
+                if (lanAccessEnabled) {
+                    btnResume.nextFocusRightId = R.id.btn_tab_live
+                    btnToggleLan.nextFocusRightId = R.id.btn_tab_live
+                    btnGoToSettings.nextFocusRightId = R.id.btn_tab_live
+                    btnOpenSetup.nextFocusRightId = if (copyVisible) R.id.btn_copy_local_url else R.id.btn_tab_adif
+                    btnExitApp.nextFocusRightId = if (copyVisible) R.id.btn_copy_local_url else R.id.btn_tab_parks
+
+                    btnTabAdif.nextFocusDownId = if (copyVisible) R.id.btn_copy_local_url else R.id.btn_tab_adif
+                    btnTabParks.nextFocusDownId = if (copyVisible) R.id.btn_copy_local_url else R.id.btn_tab_parks
+                    btnTabLive.nextFocusUpId = if (copyVisible) R.id.btn_copy_local_url else R.id.btn_tab_live
+                    btnTabAntennas.nextFocusUpId = if (copyVisible) R.id.btn_copy_local_url else R.id.btn_tab_antennas
+                } else {
+                    btnResume.nextFocusRightId = R.id.btn_resume
+                    btnToggleLan.nextFocusRightId = R.id.btn_toggle_lan
+                    btnGoToSettings.nextFocusRightId = R.id.btn_go_to_settings
+                    btnOpenSetup.nextFocusRightId = R.id.btn_open_setup
+                    btnExitApp.nextFocusRightId = R.id.btn_exit_app
+                }
+            } else {
+                // Portrait
+                if (lanAccessEnabled) {
+                    btnExitApp.nextFocusDownId = R.id.btn_tab_live
+                    btnTabAdif.nextFocusDownId = if (copyVisible) R.id.btn_copy_local_url else R.id.btn_resume
+                    btnTabParks.nextFocusDownId = if (copyVisible) R.id.btn_copy_local_url else R.id.btn_resume
+                    btnResume.nextFocusUpId = if (copyVisible) R.id.btn_copy_local_url else R.id.btn_tab_adif
+                } else {
+                    btnExitApp.nextFocusDownId = R.id.btn_resume
+                    btnResume.nextFocusUpId = R.id.btn_exit_app
+                }
+            }
+        }
+
         fun updateEndpointsAndQr() {
             btnTabLive.isSelected = (currentTab == EndpointTab.LIVE)
             btnTabAntennas.isSelected = (currentTab == EndpointTab.ANTENNAS)
+            btnTabAdif.isSelected = (currentTab == EndpointTab.ADIF)
+            btnTabParks.isSelected = (currentTab == EndpointTab.PARKS)
 
             val isTv = activity.isFireTvOrTv()
             val hostName = resolvedMdnsHost()
@@ -245,81 +303,33 @@ class SettingsPanelController(private val activity: MainActivity) {
                 tvLanStatusNotice?.visibility = View.GONE
             }
 
-            if (currentTab == EndpointTab.LIVE) {
-                tvLanTargetHint.text = activity.getString(R.string.lan_scan_guidance)
-                tvLocalUrlValue.text = "http://$hostName:${activity.actualRwPort}/live.html"
+            tvLanTargetHint.text = activity.getString(currentTab.guidanceRes)
+            val port = getEndpointPort(currentTab)
+            if (currentTab.usesRestPort && port <= 0) {
+                tvLocalUrlValue.text = activity.getString(
+                    currentTab.portConflictRes ?: R.string.antenna_page_ports_conflict
+                )
+                tvIpUrlValue.visibility = View.GONE
+                ivLocalAccessQr.setImageBitmap(null)
+                btnCopyLocalUrl.visibility = View.GONE
+            } else {
+                tvLocalUrlValue.text = "http://$hostName:$port/${currentTab.path}"
 
                 val targetUrl: String
                 if (!ip.isNullOrEmpty()) {
-                    tvIpUrlValue.text = "or http://$ip:${activity.actualRwPort}/live.html"
+                    tvIpUrlValue.text = "or http://$ip:$port/${currentTab.path}"
                     tvIpUrlValue.visibility = View.VISIBLE
-                    targetUrl = "http://$ip:${activity.actualRwPort}/live.html"
+                    targetUrl = "http://$ip:$port/${currentTab.path}"
                 } else {
                     tvIpUrlValue.visibility = View.GONE
-                    targetUrl = "http://$hostName:${activity.actualRwPort}/live.html"
+                    targetUrl = "http://$hostName:$port/${currentTab.path}"
                 }
 
                 val qrBmp = HamClockNative.generateQRCodeBitmap(targetUrl, scale = 5, border = 2)
                 ivLocalAccessQr.setImageBitmap(qrBmp)
                 btnCopyLocalUrl.visibility = if (!isTv) View.VISIBLE else View.GONE
-            } else {
-                tvLanTargetHint.text = activity.getString(R.string.antenna_page_guidance)
-                if (activity.actualRestPort <= 0) {
-                    tvLocalUrlValue.text = activity.getString(R.string.antenna_page_ports_conflict)
-                    tvIpUrlValue.visibility = View.GONE
-                    ivLocalAccessQr.setImageBitmap(null)
-                    btnCopyLocalUrl.visibility = View.GONE
-                } else {
-                    tvLocalUrlValue.text = "http://$hostName:${activity.actualRestPort}/antennas.html"
-
-                    val targetUrl: String
-                    if (!ip.isNullOrEmpty()) {
-                        tvIpUrlValue.text = "or http://$ip:${activity.actualRestPort}/antennas.html"
-                        tvIpUrlValue.visibility = View.VISIBLE
-                        targetUrl = "http://$ip:${activity.actualRestPort}/antennas.html"
-                    } else {
-                        tvIpUrlValue.visibility = View.GONE
-                        targetUrl = "http://$hostName:${activity.actualRestPort}/antennas.html"
-                    }
-
-                    val qrBmp = HamClockNative.generateQRCodeBitmap(targetUrl, scale = 5, border = 2)
-                    ivLocalAccessQr.setImageBitmap(qrBmp)
-                    btnCopyLocalUrl.visibility = if (!isTv) View.VISIBLE else View.GONE
-                }
             }
-        }
-
-        fun updateDynamicPage1Focus() {
-            val isLandscape = activity.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
-            val copyVisible = btnCopyLocalUrl.visibility == View.VISIBLE
-
-            if (isLandscape) {
-                if (lanAccessEnabled) {
-                    btnResume.nextFocusRightId = R.id.btn_tab_live
-                    btnToggleLan.nextFocusRightId = R.id.btn_tab_live
-                    btnGoToSettings.nextFocusRightId = R.id.btn_tab_live
-                    btnOpenSetup.nextFocusRightId = if (copyVisible) R.id.btn_copy_local_url else R.id.btn_tab_live
-                    btnExitApp.nextFocusRightId = if (copyVisible) R.id.btn_copy_local_url else R.id.btn_tab_antennas
-
-                    btnTabLive.nextFocusDownId = if (copyVisible) R.id.btn_copy_local_url else R.id.btn_tab_live
-                    btnTabAntennas.nextFocusDownId = if (copyVisible) R.id.btn_copy_local_url else R.id.btn_tab_antennas
-                } else {
-                    btnResume.nextFocusRightId = R.id.btn_resume
-                    btnToggleLan.nextFocusRightId = R.id.btn_toggle_lan
-                    btnGoToSettings.nextFocusRightId = R.id.btn_go_to_settings
-                    btnOpenSetup.nextFocusRightId = R.id.btn_open_setup
-                    btnExitApp.nextFocusRightId = R.id.btn_exit_app
-                }
-            } else {
-                // Portrait
-                if (lanAccessEnabled) {
-                    btnExitApp.nextFocusDownId = R.id.btn_tab_live
-                    btnResume.nextFocusUpId = if (copyVisible) R.id.btn_copy_local_url else R.id.btn_tab_live
-                } else {
-                    btnExitApp.nextFocusDownId = R.id.btn_resume
-                    btnResume.nextFocusUpId = R.id.btn_exit_app
-                }
-            }
+            updateDynamicPage1Focus()
         }
 
         fun updateLanCardAndToggle() {
@@ -341,6 +351,12 @@ class SettingsPanelController(private val activity: MainActivity) {
             updateMdnsHelpText()
         }
 
+        fun updateResolutionButtons(resolution: String) {
+            btnRes1600.isSelected = (resolution == "1600x960")
+            btnRes2400.isSelected = (resolution == "2400x1440")
+            btnRes3200.isSelected = (resolution == "3200x1920")
+        }
+
         fun updateOverscanButtons(percent: Int) {
             btnOverscan0.isSelected = (percent == 0)
             btnOverscan3.isSelected = (percent == 3)
@@ -356,12 +372,20 @@ class SettingsPanelController(private val activity: MainActivity) {
         fun checkBackendChangeAndRestart(): Boolean {
             val entered = etBackendHost.text.toString().trim()
             val newHost = if (entered.isNotEmpty()) entered else defaultBackend
-            if (newHost != initialBackendHost) {
-                Log.i(TAG, "Backend changed from '$initialBackendHost' to '$newHost'. Clearing cache and restarting.")
-                initialBackendHost = newHost
-                prefs.edit().putString(PREF_BACKEND_HOST, newHost).commit()
-                val dataDir = File(activity.filesDir, "hamclock_data")
-                activity.clearHamClockCache(dataDir)
+            val backendChanged = newHost != initialBackendHost
+            val resolutionChanged = selectedResolution != initialResolution
+            if (backendChanged || resolutionChanged) {
+                if (backendChanged) {
+                    Log.i(TAG, "Backend changed from '$initialBackendHost' to '$newHost'. Clearing cache and restarting.")
+                    initialBackendHost = newHost
+                    prefs.edit().putString(PREF_BACKEND_HOST, newHost).commit()
+                    val dataDir = File(activity.filesDir, "hamclock_data")
+                    activity.clearHamClockCache(dataDir)
+                }
+                if (resolutionChanged) {
+                    Log.i(TAG, "Resolution changed from '$initialResolution' to '$selectedResolution'. Restarting.")
+                    initialResolution = selectedResolution
+                }
                 dialog?.dismiss()
                 activity.restartApp()
                 return true
@@ -372,15 +396,26 @@ class SettingsPanelController(private val activity: MainActivity) {
         fun setupPage2FocusNavigation() {
             val isTv = activity.isFireTvOrTv()
             val startOnBootSupported = AutoStartHelper.isStartOnBootSupported(isTv)
+            val runInBackgroundSupported = AutoStartHelper.isRunInBackgroundSupported()
+            val afterBootTargetId = if (runInBackgroundSupported) R.id.cb_run_in_background else R.id.btn_update_on
 
             etMdnsName.nextFocusUpId = R.id.btn_settings_back
             btnSettingsBack.nextFocusDownId = R.id.et_mdns_name
 
+            etBackendHost.nextFocusDownId = R.id.btn_res_1600
+            btnRes1600.nextFocusUpId = R.id.et_backend_host
+            btnRes2400.nextFocusUpId = R.id.et_backend_host
+            btnRes3200.nextFocusUpId = R.id.et_backend_host
+
+            var lastBeforeUpdateId = R.id.btn_res_1600
+
             if (isTv) {
-                etBackendHost.nextFocusDownId = R.id.btn_overscan_0
-                btnOverscan0.nextFocusUpId = R.id.et_backend_host
-                btnOverscan3.nextFocusUpId = R.id.et_backend_host
-                btnOverscan5.nextFocusUpId = R.id.et_backend_host
+                btnRes1600.nextFocusDownId = R.id.btn_overscan_0
+                btnRes2400.nextFocusDownId = R.id.btn_overscan_0
+                btnRes3200.nextFocusDownId = R.id.btn_overscan_0
+                btnOverscan0.nextFocusUpId = R.id.btn_res_1600
+                btnOverscan3.nextFocusUpId = R.id.btn_res_1600
+                btnOverscan5.nextFocusUpId = R.id.btn_res_1600
 
                 if (startOnBootSupported) {
                     btnOverscan0.nextFocusDownId = R.id.cb_start_on_boot
@@ -388,18 +423,21 @@ class SettingsPanelController(private val activity: MainActivity) {
                     btnOverscan5.nextFocusDownId = R.id.cb_start_on_boot
                     cbStartOnBoot.nextFocusUpId = R.id.btn_overscan_0
                 } else {
-                    btnOverscan0.nextFocusDownId = R.id.cb_run_in_background
-                    btnOverscan3.nextFocusDownId = R.id.cb_run_in_background
-                    btnOverscan5.nextFocusDownId = R.id.cb_run_in_background
-                    cbRunInBackground.nextFocusUpId = R.id.btn_overscan_0
+                    btnOverscan0.nextFocusDownId = afterBootTargetId
+                    btnOverscan3.nextFocusDownId = afterBootTargetId
+                    btnOverscan5.nextFocusDownId = afterBootTargetId
+                    lastBeforeUpdateId = R.id.btn_overscan_0
                 }
             } else {
                 if (startOnBootSupported) {
-                    etBackendHost.nextFocusDownId = R.id.cb_start_on_boot
-                    cbStartOnBoot.nextFocusUpId = R.id.et_backend_host
+                    btnRes1600.nextFocusDownId = R.id.cb_start_on_boot
+                    btnRes2400.nextFocusDownId = R.id.cb_start_on_boot
+                    btnRes3200.nextFocusDownId = R.id.cb_start_on_boot
+                    cbStartOnBoot.nextFocusUpId = R.id.btn_res_1600
                 } else {
-                    etBackendHost.nextFocusDownId = R.id.cb_run_in_background
-                    cbRunInBackground.nextFocusUpId = R.id.et_backend_host
+                    btnRes1600.nextFocusDownId = afterBootTargetId
+                    btnRes2400.nextFocusDownId = afterBootTargetId
+                    btnRes3200.nextFocusDownId = afterBootTargetId
                 }
             }
 
@@ -407,14 +445,22 @@ class SettingsPanelController(private val activity: MainActivity) {
                 if (llAutostartHelper.visibility == View.VISIBLE) {
                     cbStartOnBoot.nextFocusDownId = R.id.btn_open_autostart
                     btnOpenAutostart.nextFocusUpId = R.id.cb_start_on_boot
-                    btnOpenAutostart.nextFocusDownId = R.id.cb_run_in_background
-                    cbRunInBackground.nextFocusUpId = R.id.btn_open_autostart
+                    btnOpenAutostart.nextFocusDownId = afterBootTargetId
+                    lastBeforeUpdateId = R.id.btn_open_autostart
                 } else {
-                    cbStartOnBoot.nextFocusDownId = R.id.cb_run_in_background
-                    if (isTv) {
-                        cbRunInBackground.nextFocusUpId = R.id.cb_start_on_boot
-                    }
+                    cbStartOnBoot.nextFocusDownId = afterBootTargetId
+                    lastBeforeUpdateId = R.id.cb_start_on_boot
                 }
+            }
+
+            if (runInBackgroundSupported) {
+                cbRunInBackground.nextFocusUpId = lastBeforeUpdateId
+                cbRunInBackground.nextFocusDownId = R.id.btn_update_on
+                btnUpdateOn.nextFocusUpId = R.id.cb_run_in_background
+                btnUpdateOff.nextFocusUpId = R.id.cb_run_in_background
+            } else {
+                btnUpdateOn.nextFocusUpId = lastBeforeUpdateId
+                btnUpdateOff.nextFocusUpId = lastBeforeUpdateId
             }
         }
 
@@ -504,26 +550,22 @@ class SettingsPanelController(private val activity: MainActivity) {
             }, 150)
         }
 
-        applyFocusZoom(btnTabLive, 1.04f) { hasFocus ->
-            if (hasFocus) {
-                currentTab = EndpointTab.LIVE
+        listOf(
+            btnTabLive to EndpointTab.LIVE,
+            btnTabAntennas to EndpointTab.ANTENNAS,
+            btnTabAdif to EndpointTab.ADIF,
+            btnTabParks to EndpointTab.PARKS
+        ).forEach { (btn, tab) ->
+            applyFocusZoom(btn, 1.04f) { hasFocus ->
+                if (hasFocus) {
+                    currentTab = tab
+                    updateEndpointsAndQr()
+                }
+            }
+            btn.setOnClickListener {
+                currentTab = tab
                 updateEndpointsAndQr()
             }
-        }
-        btnTabLive.setOnClickListener {
-            currentTab = EndpointTab.LIVE
-            updateEndpointsAndQr()
-        }
-
-        applyFocusZoom(btnTabAntennas, 1.04f) { hasFocus ->
-            if (hasFocus) {
-                currentTab = EndpointTab.ANTENNAS
-                updateEndpointsAndQr()
-            }
-        }
-        btnTabAntennas.setOnClickListener {
-            currentTab = EndpointTab.ANTENNAS
-            updateEndpointsAndQr()
         }
 
         applyFocusZoom(btnCopyLocalUrl)
@@ -536,13 +578,7 @@ class SettingsPanelController(private val activity: MainActivity) {
         }
 
         // Setup Page 2 (SETTINGS) Action Listeners & Focus
-        fun getNextSettingAfterBackend(): View {
-            return when {
-                llTvOverscan.visibility == View.VISIBLE -> btnOverscan0
-                llStartOnBootSection.visibility == View.VISIBLE -> cbStartOnBoot
-                else -> cbRunInBackground
-            }
-        }
+        fun getNextSettingAfterBackend(): View = btnRes1600
 
         etMdnsName.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -618,6 +654,21 @@ class SettingsPanelController(private val activity: MainActivity) {
             false
         }
 
+        // Resolution selector
+        updateResolutionButtons(selectedResolution)
+        listOf(
+            btnRes1600 to "1600x960",
+            btnRes2400 to "2400x1440",
+            btnRes3200 to "3200x1920"
+        ).forEach { (btn, res) ->
+            applyFocusZoom(btn)
+            btn.setOnClickListener {
+                selectedResolution = res
+                updateResolutionButtons(res)
+                prefs.edit().putString(PREF_RESOLUTION, res).commit()
+            }
+        }
+
         // Overscan
         llTvOverscan.visibility = if (activity.isFireTvOrTv()) View.VISIBLE else View.GONE
         applyFocusZoom(btnOverscan0)
@@ -678,9 +729,14 @@ class SettingsPanelController(private val activity: MainActivity) {
         }
 
         // Run in Background
-        applyFocusZoom(cbRunInBackground, 1.02f)
-        cbRunInBackground.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean(PREF_RUN_IN_BACKGROUND, isChecked).commit()
+        if (!AutoStartHelper.isRunInBackgroundSupported()) {
+            llRunInBackgroundSection.visibility = View.GONE
+        } else {
+            llRunInBackgroundSection.visibility = View.VISIBLE
+            applyFocusZoom(cbRunInBackground, 1.02f)
+            cbRunInBackground.setOnCheckedChangeListener { _, isChecked ->
+                prefs.edit().putBoolean(PREF_RUN_IN_BACKGROUND, isChecked).commit()
+            }
         }
 
         // Check for Updates
@@ -725,7 +781,7 @@ class SettingsPanelController(private val activity: MainActivity) {
             if (!activity.hasLocationPermission()) {
                 activity.requestLocationPermission()
             } else {
-                Toast.makeText(activity, R.string.location_setting_granted, Toast.LENGTH_SHORT).show()
+                activity.refreshDeLocationFromHost(showToast = true)
             }
         }
 

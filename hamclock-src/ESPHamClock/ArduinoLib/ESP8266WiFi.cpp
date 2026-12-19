@@ -18,6 +18,12 @@
 #include <netdb.h>
 
 #include "ESP8266WiFi.h"
+#if defined(VIRTUAL_MAC)
+#include <pthread.h>
+#endif
+#if defined(_IS_IOS)
+#define getentropy(b,n) (arc4random_buf (b, n), 0)      // not in the iOS SDK
+#endif
 
 #if defined(_LINUX_WIRELESS_OK)
 #include <linux/wireless.h>
@@ -139,6 +145,10 @@ void WiFi::begin (char *ssid, char *pw)
 IPAddress WiFi::localIP(void)
 {
 	static IPAddress a;                     // cache once found
+
+#if defined(_IS_WASM)
+        return (a);                             // browser: no local IP to discover, and no raw sockets
+#endif
 
         // try cache first
         if (a[0] != 0)
@@ -442,7 +452,7 @@ bool WiFi::RSSI(int &value, bool &is_dbm)
                (iwstats.qual.updated & IW_QUAL_LEVEL_UPDATED ? " (updated)" :""));
         }
         is_dbm = (iwstats.qual.updated & IW_QUAL_DBM) != 0;
-        value = is_dbm ? -iwstats.qual.level/10 : iwstats.qual.level;    // level is -dbm*10 else percentage
+        value = is_dbm ? (int8_t)iwstats.qual.level : iwstats.qual.level;   // dBm is stored as a signed byte
     } else if (debugLevel(DEBUG_WIFI, 1))
         printf ("No wifi found\n");
 
@@ -476,7 +486,7 @@ bool WiFi::RSSI(int &value, bool &is_dbm)
 
 
 
-#ifdef __APPLE__
+#if defined(_IS_APPLE)
 
         static const char cmd[] =
             "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport -I";
@@ -495,7 +505,7 @@ bool WiFi::RSSI(int &value, bool &is_dbm)
         if (debugLevel(DEBUG_WIFI, 1) && !ok)
             printf ("No RSSI from apple\n");
 
-#endif // __APPLE__
+#endif // _IS_APPLE
 
 
     return (ok);
@@ -503,6 +513,10 @@ bool WiFi::RSSI(int &value, bool &is_dbm)
 
 int WiFi::status(void)
 {
+#if defined(_IS_WASM)
+        // browser: no interfaces to enumerate; if the page loaded, we have a network
+        return (WL_CONNECTED);
+#endif
 	// get list of all interfaces
 	struct ifaddrs *ifp0;
 	if (getifaddrs(&ifp0) < 0) {
@@ -541,6 +555,60 @@ int WiFi::mode (int m)
 
 std::string WiFi::macAddress(void)
 {
+#if defined(VIRTUAL_MAC)
+	// no /sbin/ip or /sbin/ifconfig (or real MAC hidden); persist a per-install virtual MAC in our_dir
+	static pthread_mutex_t mac_lock = PTHREAD_MUTEX_INITIALIZER;
+	static std::string cached_mac;
+
+	pthread_mutex_lock (&mac_lock);
+	if (!cached_mac.empty()) {
+	    std::string out = cached_mac;
+	    pthread_mutex_unlock (&mac_lock);
+	    return (out);
+	}
+	if (our_dir.empty()) {
+	    pthread_mutex_unlock (&mac_lock);
+	    return (std::string("FF:FF:FF:FF:FF:FF"));
+	}
+
+	std::string path = our_dir + ".mac_address";
+	char buf[64] = {0};
+	if (FILE *fp = fopen (path.c_str(), "r")) {
+	    if (fgets (buf, sizeof(buf), fp)) {
+	        buf[strcspn (buf, "\r\n")] = '\0';
+	        unsigned int m1, m2, m3, m4, m5, m6;
+	        char extra;
+	        if (sscanf (buf, "%2x:%2x:%2x:%2x:%2x:%2x%c", &m1, &m2, &m3, &m4, &m5, &m6, &extra) == 6) {
+	            fclose (fp);
+	            cached_mac = buf;
+	            std::string out = cached_mac;
+	            pthread_mutex_unlock (&mac_lock);
+	            return (out);
+	        }
+	    }
+	    fclose (fp);
+	}
+
+	uint8_t b[6] = {0};
+	if (getentropy (b, sizeof(b)) != 0)
+	    for (size_t i = 0; i < sizeof(b); i++)
+	        b[i] = (uint8_t) rand();
+	b[0] = (uint8_t) ((b[0] & 0xFE) | 0x02);        // locally administered unicast
+
+	snprintf (buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+	          b[0], b[1], b[2], b[3], b[4], b[5]);
+	std::string tmp = path + ".tmp";
+	if (FILE *fp = fopen (tmp.c_str(), "w")) {
+	    bool ok = fprintf (fp, "%s\n", buf) > 0;
+	    ok = (fclose (fp) == 0) && ok;
+	    if (ok)
+	        (void) rename (tmp.c_str(), path.c_str());
+	}
+	cached_mac = buf;
+	std::string out = cached_mac;
+	pthread_mutex_unlock (&mac_lock);
+	return (out);
+#endif
 	char line[128];
 
 #if defined(_WIN32)

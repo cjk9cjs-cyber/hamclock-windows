@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <pthread.h>
 #include <sys/time.h>
+#include <vector>
 
 #ifdef _USE_X11
 
@@ -162,6 +163,11 @@ class Adafruit_RA8875 {
         // non-standard access to full underlying resolution
 	void drawPixelRaw(int16_t x, int16_t y, uint16_t color16);
 	void drawLineRaw(int16_t x0, int16_t y0, int16_t x1, int16_t y1, int16_t thickness, uint16_t color16);
+	void beginRecolor(uint16_t old1, uint16_t old2);
+	void endRecolor(void);
+	void beginSave(void);
+	void endSave(void);
+	void restoreSaved(void);
 	void fillRectRaw(int16_t x0, int16_t y0, int16_t w, int16_t h, uint16_t color16);
 	void drawRectRaw(int16_t x0, int16_t y0, int16_t w, int16_t h, uint16_t color16);
 	void fillCircleRaw(int16_t x0, int16_t y0, uint16_t r, uint16_t color16);
@@ -190,6 +196,13 @@ class Adafruit_RA8875 {
         // set and get current mouse position
         bool getMouse (uint16_t *x, uint16_t *y);
         void setMouse (int x, int y);
+#if defined(_IS_WASM) && defined(_WEB_ONLY)
+        // browser build: the page reads the staged 0x00RRGGBB pixels straight out of shared wasm memory
+        const void *wasmStage(void);
+        int wasmStageW(void);
+        int wasmStageH(void);
+        int wasmStageBPP(void);
+#endif
         bool warpCursor (char dir, unsigned n, int *xp, int *yp);
 
         // set mmap'ed location and size of day and night images, size in units of uint16_t
@@ -334,6 +347,9 @@ class Adafruit_RA8875 {
 
 	// frame buffer is drawn in separate thread protected by fb_lock
         static void *fbThreadHelper(void *me);
+        void initCanvasAndStage(void);
+        void initInputLocks(void);
+        void initFBLockAndThread(void);
         #define APP_WIDTH  800
         #define APP_HEIGHT 480
 	void fbThread ();
@@ -353,7 +369,13 @@ class Adafruit_RA8875 {
 	int FB_Y0;
 
         // full res helpers
+	fbpix_t grayfb (fbpix_t color);
 	void plotfb (int16_t x, int16_t y, fbpix_t color);
+	bool recolor_on = false;        // set when plotfb may only replace these two colors
+	fbpix_t recolor_old1 = 0, recolor_old2 = 0;
+	struct SavedPix { int16_t x, y; fbpix_t was, now; };
+	std::vector<SavedPix> saved_pix;        // what plotfb changed since beginSave()
+	bool save_on = false;
         void plotDrawRect (int16_t x0, int16_t y0, int16_t w, int16_t h, fbpix_t fbpix);
         void plotFillRect (int16_t x0, int16_t y0, int16_t w, int16_t h, fbpix_t fbpix);
         void plotDrawCircle (int16_t x0, int16_t y0, uint16_t r0, fbpix_t fbpix);
